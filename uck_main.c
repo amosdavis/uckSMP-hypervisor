@@ -356,6 +356,11 @@ static vm_fault_t uck_fault(struct vm_fault *vmf)
 					vmf->page = page;
 					return 0;
 				}
+				if (entry &&
+				    uck_page_get_state(entry) != UCK_PAGE_IN_TRANSIT) {
+					atomic_set(&entry->state, UCK_PAGE_IN_TRANSIT);
+					atomic_long_inc(&uck_state.pages_transit);
+				}
 				mutex_unlock(&region->lock);
 			}
 		}
@@ -917,7 +922,10 @@ static int __init uck_init(void)
 	if (uck_subsys_enabled("heartbeat"))
 		uck_subsys_register(&uck_subsys_heartbeat);
 
-	/* Create /proc/uck */
+	/* Create /proc/uck and RPC workqueue */
+	ret = uck_net_init();
+	if (ret < 0)
+		goto err_net;
 	uck_sysinfo_init();
 
 	/* Security hardening subsystems (always active for core safety) */
@@ -965,6 +973,8 @@ static int __init uck_init(void)
 
 	return 0;
 
+err_net:
+	device_destroy(uck_class, uck_devno);
 err_device:
 	class_destroy(uck_class);
 err_class:
@@ -996,6 +1006,7 @@ static void __exit uck_exit(void)
 	uck_heartbeat_stop();
 	uck_net_stop();
 	uck_cleanup_regions();
+	uck_net_exit();
 	uck_sysinfo_exit();
 	uck_subsys_exit();
 

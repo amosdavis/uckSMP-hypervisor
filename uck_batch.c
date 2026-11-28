@@ -189,7 +189,6 @@ int uck_net_fetch_pages_batch(struct uck_region *region,
 		entry->page = pages[i];
 		entry->owner_node = owner_node;
 		entry->write_mapped = false;
-		get_page(pages[i]);
 		wake_up_all(&entry->waitq);
 		fetched++;
 	}

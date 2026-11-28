@@ -22,6 +22,8 @@
 #include <linux/sockptr.h>
 #include <linux/list.h>
 #include <linux/sched/task.h>
+#include <linux/workqueue.h>
+#include <linux/completion.h>
 
 #include "uck_internal.h"
 
@@ -31,12 +33,47 @@ struct uck_client_conn {
 	struct task_struct *task;
 };
 
+struct uck_sock_io_work {
+	struct work_struct work;
+	struct completion done;
+	struct socket *sock;
+	void *buf;
+	int len;
+	int ret;
+	bool is_send;
+};
+
+struct uck_conn_work {
+	struct work_struct work;
+	struct completion done;
+	struct uck_remote_node *node;
+	int ret;
+};
+
 static DEFINE_MUTEX(uck_clients_lock);
 static LIST_HEAD(uck_clients_list);
+static struct workqueue_struct *uck_rpc_wq;
+
+int uck_net_init(void)
+{
+	uck_rpc_wq = alloc_workqueue("uck_rpc_wq",
+				     WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+	if (!uck_rpc_wq)
+		return -ENOMEM;
+	return 0;
+}
+
+void uck_net_exit(void)
+{
+	if (uck_rpc_wq) {
+		destroy_workqueue(uck_rpc_wq);
+		uck_rpc_wq = NULL;
+	}
+}
 
 /* ---- Helpers (non-static for use by other modules) ---- */
 
-int uck_sock_send(struct socket *sock, void *buf, int len)
+static int uck_sock_send_raw(struct socket *sock, void *buf, int len)
 {
 	struct kvec iov = { .iov_base = buf, .iov_len = len };
 	struct msghdr msg = { .msg_flags = MSG_NOSIGNAL };
@@ -53,7 +90,7 @@ int uck_sock_send(struct socket *sock, void *buf, int len)
 	return sent;
 }
 
-int uck_sock_recv(struct socket *sock, void *buf, int len)
+static int uck_sock_recv_raw(struct socket *sock, void *buf, int len)
 {
 	struct kvec iov = { .iov_base = buf, .iov_len = len };
 	struct msghdr msg = { .msg_flags = MSG_WAITALL | MSG_NOSIGNAL };
@@ -69,6 +106,57 @@ int uck_sock_recv(struct socket *sock, void *buf, int len)
 		rcvd += ret;
 	}
 	return rcvd;
+}
+
+static void uck_sock_io_work_fn(struct work_struct *ws)
+{
+	struct uck_sock_io_work *w =
+		container_of(ws, struct uck_sock_io_work, work);
+
+	if (w->is_send)
+		w->ret = uck_sock_send_raw(w->sock, w->buf, w->len);
+	else
+		w->ret = uck_sock_recv_raw(w->sock, w->buf, w->len);
+	complete(&w->done);
+}
+
+static int uck_sock_run_io(struct socket *sock, void *buf, int len,
+			   bool is_send)
+{
+	struct uck_sock_io_work w;
+
+	/*
+	 * User threads (e.g. Go runtime SIGURG preemption) can get pending
+	 * non-fatal signals that cause kernel_sendmsg/kernel_recvmsg to fail
+	 * with -ERESTARTSYS (-512). Offload socket I/O from user context to a
+	 * kworker (PF_KTHREAD) so page faults and ioctls are never aborted.
+	 */
+	if ((current->flags & PF_KTHREAD) || !uck_rpc_wq)
+		return is_send ? uck_sock_send_raw(sock, buf, len) :
+				 uck_sock_recv_raw(sock, buf, len);
+
+	INIT_WORK_ONSTACK(&w.work, uck_sock_io_work_fn);
+	init_completion(&w.done);
+	w.sock = sock;
+	w.buf = buf;
+	w.len = len;
+	w.ret = -EIO;
+	w.is_send = is_send;
+
+	queue_work(uck_rpc_wq, &w.work);
+	wait_for_completion(&w.done);
+	destroy_work_on_stack(&w.work);
+	return w.ret;
+}
+
+int uck_sock_send(struct socket *sock, void *buf, int len)
+{
+	return uck_sock_run_io(sock, buf, len, true);
+}
+
+int uck_sock_recv(struct socket *sock, void *buf, int len)
+{
+	return uck_sock_run_io(sock, buf, len, false);
 }
 
 /* Send header + optional payload in one call */
@@ -543,9 +631,10 @@ void uck_net_stop(void)
 
 /* ---- Outbound: connect to a remote node ---- */
 
-int uck_net_connect_node(struct uck_remote_node *node)
+static int uck_net_connect_node_raw(struct uck_remote_node *node)
 {
 	struct sockaddr_in addr;
+	struct __kernel_old_timeval tv;
 	int ret;
 
 	if (node->connected)
@@ -555,6 +644,14 @@ int uck_net_connect_node(struct uck_remote_node *node)
 			       &node->sock);
 	if (ret < 0)
 		return ret;
+
+	/* Bound connect/send/recv waits so workers always complete in finite time */
+	tv.tv_sec = 5;
+	tv.tv_usec = 0;
+	sock_setsockopt(node->sock, SOL_SOCKET, SO_SNDTIMEO_OLD,
+			KERNEL_SOCKPTR((char *)&tv), sizeof(tv));
+	sock_setsockopt(node->sock, SOL_SOCKET, SO_RCVTIMEO_OLD,
+			KERNEL_SOCKPTR((char *)&tv), sizeof(tv));
 
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
@@ -572,6 +669,35 @@ int uck_net_connect_node(struct uck_remote_node *node)
 	node->connected = true;
 	pr_info("uck: connected to node %u\n", node->info.node_id);
 	return 0;
+}
+
+static void uck_conn_work_fn(struct work_struct *ws)
+{
+	struct uck_conn_work *w = container_of(ws, struct uck_conn_work, work);
+
+	w->ret = uck_net_connect_node_raw(w->node);
+	complete(&w->done);
+}
+
+int uck_net_connect_node(struct uck_remote_node *node)
+{
+	struct uck_conn_work w;
+
+	if (node->connected)
+		return 0;
+
+	if ((current->flags & PF_KTHREAD) || !uck_rpc_wq)
+		return uck_net_connect_node_raw(node);
+
+	INIT_WORK_ONSTACK(&w.work, uck_conn_work_fn);
+	init_completion(&w.done);
+	w.node = node;
+	w.ret = -EIO;
+
+	queue_work(uck_rpc_wq, &w.work);
+	wait_for_completion(&w.done);
+	destroy_work_on_stack(&w.work);
+	return w.ret;
 }
 
 /* ---- Outbound: fetch a page from a remote node ---- */

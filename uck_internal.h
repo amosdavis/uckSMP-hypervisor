@@ -229,6 +229,8 @@ struct uck_page_entry *uck_page_alloc_entry(struct uck_region *region, pgoff_t i
 void uck_page_free_all(struct uck_region *region);
 
 /* uck_net.c */
+int uck_net_init(void);
+void uck_net_exit(void);
 int uck_net_start_listener(u16 port);
 void uck_net_stop(void);
 int uck_net_fetch_page(struct uck_region *region, pgoff_t page_index, void *dst);
