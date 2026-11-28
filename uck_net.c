@@ -454,7 +454,7 @@ int uck_net_start_listener(u16 port)
 	addr.sin_addr.s_addr = htonl(INADDR_ANY);
 	addr.sin_port = htons(port);
 
-	ret = kernel_bind(uck_state.listen_sock, (struct sockaddr *)&addr,
+	ret = kernel_bind(uck_state.listen_sock, (uck_sockaddr_t *)&addr,
 			  sizeof(addr));
 	if (ret < 0) {
 		pr_err("uck: bind failed: %d\n", ret);
@@ -561,7 +561,7 @@ int uck_net_connect_node(struct uck_remote_node *node)
 	addr.sin_addr.s_addr = node->info.ip_addr;
 	addr.sin_port = htons(node->info.port);
 
-	ret = kernel_connect(node->sock, (struct sockaddr *)&addr,
+	ret = kernel_connect(node->sock, (uck_sockaddr_t *)&addr,
 			     sizeof(addr), 0);
 	if (ret < 0) {
 		sock_release(node->sock);

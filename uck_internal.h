@@ -41,6 +41,13 @@
 	get_user_pages_remote(mm, addr, nr, flags, pages, NULL, NULL)
 #endif
 
+/* kernel_bind()/kernel_connect() switched to sockaddr_unsized in kernel 6.19 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+#define uck_sockaddr_t struct sockaddr_unsized
+#else
+#define uck_sockaddr_t struct sockaddr
+#endif
+
 /*
  * Lock ordering (always acquire in this order to prevent deadlocks):
  *   1. uck_state.lock          (global state)
