@@ -10,8 +10,10 @@
  * proper privilege separation.
  */
 
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
@@ -30,6 +32,7 @@
 #define UCK_EXECD_MAX_JOBS 64
 
 static volatile int running = 1;
+static volatile sig_atomic_t child_exited = 0;
 static int uck_fd = -1;
 
 struct uck_job {
@@ -38,6 +41,7 @@ struct uck_job {
 	uid_t    uid;
 	gid_t    gid;
 	char     command[512];
+	char     workdir[256];
 	pid_t    pid;
 	int      active;
 };
@@ -52,19 +56,54 @@ static void sighandler(int sig)
 
 static void sigchld_handler(int sig)
 {
+	(void)sig;
+	child_exited = 1;
+}
+
+static void report_job_exit(uint32_t job_id, int status)
+{
+	int code;
+
+	if (WIFEXITED(status))
+		code = WEXITSTATUS(status);
+	else if (WIFSIGNALED(status))
+		code = 128 + WTERMSIG(status);
+	else
+		code = -1;
+
+	syslog(LOG_INFO, "uck_execd: job %u exited with status %d",
+	       job_id, code);
+
+	/* Report the exit code to the kernel so the job table and any
+	 * remote submitter are updated */
+	if (uck_fd >= 0) {
+		struct uck_execd_req report;
+
+		memset(&report, 0, sizeof(report));
+		report.job_id = job_id;
+		report.report = 1;
+		report.exit_code = code;
+		if (ioctl(uck_fd, UCK_IOC_EXECD_POLL, &report) < 0) {
+			syslog(LOG_WARNING, "uck_execd: report failed: %s",
+			       strerror(errno));
+		}
+	}
+}
+
+static void reap_finished_children(void)
+{
 	int status;
 	pid_t pid;
 	int i;
 
-	(void)sig;
+	if (!child_exited)
+		return;
+	child_exited = 0;
+
 	while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
 		for (i = 0; i < UCK_EXECD_MAX_JOBS; i++) {
 			if (jobs[i].active && jobs[i].pid == pid) {
-				syslog(LOG_INFO,
-				       "uck_execd: job %u (pid %d) exited "
-				       "with status %d",
-				       jobs[i].job_id, pid,
-				       WEXITSTATUS(status));
+				report_job_exit(jobs[i].job_id, status);
 				jobs[i].active = 0;
 				break;
 			}
@@ -74,19 +113,28 @@ static void sigchld_handler(int sig)
 
 static int drop_privileges(uid_t uid, gid_t gid)
 {
-	if (uid == 0)
+	struct passwd *pw;
+
+	if (uid == 0 && gid == 0)
 		return 0;  /* Already root, no drop needed */
 
-	if (setgid(gid) < 0) {
+	if (gid != 0 && setgid(gid) < 0) {
 		syslog(LOG_ERR, "uck_execd: setgid(%u) failed: %s",
 		       gid, strerror(errno));
 		return -1;
 	}
-	if (initgroups("nobody", gid) < 0) {
-		/* Non-fatal: supplementary groups */
-		syslog(LOG_WARNING,
-		       "uck_execd: initgroups failed: %s",
-		       strerror(errno));
+	if (uid == 0)
+		return 0;
+	pw = getpwuid(uid);
+	if (pw && pw->pw_name) {
+		if (initgroups(pw->pw_name, gid) < 0) {
+			syslog(LOG_WARNING,
+			       "uck_execd: initgroups(%s) failed: %s",
+			       pw->pw_name, strerror(errno));
+		}
+	} else if (setgroups(1, &gid) < 0) {
+		syslog(LOG_WARNING, "uck_execd: setgroups(%u) failed: %s",
+		       gid, strerror(errno));
 	}
 	if (setuid(uid) < 0) {
 		syslog(LOG_ERR, "uck_execd: setuid(%u) failed: %s",
@@ -96,7 +144,7 @@ static int drop_privileges(uid_t uid, gid_t gid)
 	return 0;
 }
 
-static int execute_job(struct uck_job *job)
+static int execute_job(struct uck_job *job, const char *workdir)
 {
 	pid_t pid;
 
@@ -112,6 +160,14 @@ static int execute_job(struct uck_job *job)
 		if (drop_privileges(job->uid, job->gid) < 0)
 			_exit(126);
 
+		/* Working directory, if requested */
+		if (workdir && workdir[0] && chdir(workdir) < 0) {
+			syslog(LOG_ERR,
+			       "uck_execd: chdir(%s) failed: %s",
+			       workdir, strerror(errno));
+			_exit(125);
+		}
+
 		/* Close all FDs except stdio */
 		for (int fd = 3; fd < 1024; fd++)
 			close(fd);
@@ -124,6 +180,8 @@ static int execute_job(struct uck_job *job)
 
 	job->pid    = pid;
 	job->active = 1;
+	if (workdir)
+		snprintf(job->workdir, sizeof(job->workdir), "%s", workdir);
 	syslog(LOG_INFO,
 	       "uck_execd: started job %u (pid %d) as uid=%u gid=%u: %s",
 	       job->job_id, pid, job->uid, job->gid, job->command);
@@ -158,17 +216,80 @@ int main(int argc, char *argv[])
 	       "uck_execd: ready, polling for job requests");
 
 	/*
-	 * Main loop: poll /dev/uck for incoming job requests.
-	 * In a full implementation this would use an ioctl to
-	 * dequeue pending jobs from the kernel module.
+	 * Main loop: poll the kernel module for pending job requests via
+	 * UCK_IOC_EXECD_POLL. Each dequeued request carries job_id, uid,
+	 * gid, command, and workdir. The child drops to the requesting
+	 * user's credentials before exec, so job execution happens with
+	 * proper privilege separation outside the kernel TCB.
 	 */
 	while (running) {
-		/*
-		 * Placeholder: in production, this reads job requests
-		 * from the kernel module via blocking ioctl or read().
-		 * Each request contains job_id, uid, gid, command.
-		 */
-		usleep(100000);  /* 100ms poll interval */
+		struct uck_execd_req req;
+		struct uck_job *slot = NULL;
+		int i;
+
+		reap_finished_children();
+
+		memset(&req, 0, sizeof(req));
+		req.job_id = 0;   /* 0 = dequeue next pending job */
+		req.report = 0;
+
+		if (ioctl(uck_fd, UCK_IOC_EXECD_POLL, &req) < 0) {
+			if (errno == EINTR) {
+				reap_finished_children();
+				continue;
+			}
+			syslog(LOG_ERR, "uck_execd: poll failed: %s",
+			       strerror(errno));
+			usleep(500000);
+			reap_finished_children();
+			continue;
+		}
+
+		if (req.job_id == 0) {
+			/* No pending jobs */
+			usleep(100000);  /* 100ms poll interval */
+			reap_finished_children();
+			continue;
+		}
+
+		/* Find a free tracking slot */
+		for (i = 0; i < UCK_EXECD_MAX_JOBS; i++) {
+			if (!jobs[i].active) {
+				slot = &jobs[i];
+				break;
+			}
+		}
+		if (!slot) {
+			/* Table full: report failure so the job doesn't
+			 * hang in RUNNING state forever */
+			struct uck_execd_req report;
+
+			memset(&report, 0, sizeof(report));
+			report.job_id = req.job_id;
+			report.report = 1;
+			report.exit_code = -1;
+			ioctl(uck_fd, UCK_IOC_EXECD_POLL, &report);
+			continue;
+		}
+
+		slot->job_id = req.job_id;
+		slot->src_node = 0;
+		slot->uid = req.uid;
+		slot->gid = req.gid;
+		slot->active = 1;
+		snprintf(slot->command, sizeof(slot->command), "%s",
+			 req.command);
+
+		if (execute_job(slot, req.workdir) < 0) {
+			struct uck_execd_req report;
+
+			slot->active = 0;
+			memset(&report, 0, sizeof(report));
+			report.job_id = req.job_id;
+			report.report = 1;
+			report.exit_code = 127;
+			ioctl(uck_fd, UCK_IOC_EXECD_POLL, &report);
+		}
 	}
 
 	syslog(LOG_INFO, "uck_execd: shutting down");
@@ -176,10 +297,14 @@ int main(int argc, char *argv[])
 	/* Wait for active jobs */
 	for (int i = 0; i < UCK_EXECD_MAX_JOBS; i++) {
 		if (jobs[i].active) {
+			int status = 0;
+
 			syslog(LOG_INFO,
 			       "uck_execd: waiting for job %u (pid %d)",
 			       jobs[i].job_id, jobs[i].pid);
-			waitpid(jobs[i].pid, NULL, 0);
+			if (waitpid(jobs[i].pid, &status, 0) > 0)
+				report_job_exit(jobs[i].job_id, status);
+			jobs[i].active = 0;
 		}
 	}
 

@@ -143,12 +143,29 @@ static int uck_launch_restored_process(struct uck_incoming_proc *inc)
 		inc->hdr.pid, inc->hdr.src_node);
 
 	ret = call_usermodehelper(argv[0], argv, envp, UMH_WAIT_EXEC);
-	if (ret < 0)
+	if (ret < 0) {
+		char *rm_argv[] = { "/bin/rm", "-f",
+				    "/run/uck/uck_migrate_state", NULL };
 		pr_err("uck: restore stub launch failed: %d\n", ret);
-	else
+		call_usermodehelper(rm_argv[0], rm_argv, envp, UMH_WAIT_PROC);
+	} else {
 		pr_info("uck: restore stub launched successfully\n");
+	}
 
 	return ret;
+}
+
+static void uck_migrate_send_reply(struct socket *client, u32 msg_type,
+				   u32 flags)
+{
+	struct uck_msg_hdr resp;
+
+	memset(&resp, 0, sizeof(resp));
+	resp.type = msg_type;
+	resp.src_node = uck_state.local_node.node_id;
+	resp.flags = flags;
+	resp.epoch = uck_state.cluster_epoch;
+	uck_sock_send(client, &resp, sizeof(resp));
 }
 
 /*
@@ -160,35 +177,46 @@ void uck_handle_proc_state(struct socket *client, struct uck_msg_hdr *hdr)
 {
 	struct uck_incoming_proc *inc;
 	struct uck_msg_hdr msg;
+	bool crc_err = false;
 	int ret;
 
 	inc = uck_alloc_incoming();
-	if (!inc)
+	if (!inc) {
+		uck_migrate_send_reply(client, UCK_MSG_MIGRATE_ABORT, 1);
 		return;
+	}
 
-	/* Read the proc state header + VMA/FD descriptors */
-	if (hdr->payload_len < sizeof(struct uck_proc_state_hdr)) {
-		pr_err("uck: migrate: payload too small\n");
+	/* Read the proc state header + VMA/FD/thread descriptors */
+	if (hdr->payload_len < sizeof(struct uck_proc_state_hdr) ||
+	    hdr->payload_len > 16 * 1024 * 1024) {
+		pr_err("uck: migrate: invalid payload size %u\n",
+		       hdr->payload_len);
+		atomic_long_inc(&uck_state.err_migrate);
+		uck_migrate_send_reply(client, UCK_MSG_MIGRATE_ABORT, 1);
 		uck_free_incoming(inc);
 		return;
 	}
 
 	ret = uck_sock_recv(client, &inc->hdr, sizeof(inc->hdr));
 	if (ret < 0) {
+		atomic_long_inc(&uck_state.err_migrate);
 		uck_free_incoming(inc);
 		return;
 	}
 
-	/* Read remaining VMA + FD descriptors */
+	/* Read remaining VMA + FD + thread descriptors */
 	inc->state_len = hdr->payload_len - sizeof(inc->hdr);
 	if (inc->state_len > 0) {
 		inc->state_buf = kvmalloc(inc->state_len, GFP_KERNEL);
 		if (!inc->state_buf) {
+			atomic_long_inc(&uck_state.err_migrate);
+			uck_migrate_send_reply(client, UCK_MSG_MIGRATE_ABORT, 1);
 			uck_free_incoming(inc);
 			return;
 		}
 		ret = uck_sock_recv(client, inc->state_buf, inc->state_len);
 		if (ret < 0) {
+			atomic_long_inc(&uck_state.err_migrate);
 			uck_free_incoming(inc);
 			return;
 		}
@@ -198,71 +226,133 @@ void uck_handle_proc_state(struct socket *client, struct uck_msg_hdr *hdr)
 		      inc->hdr.pid, hdr->src_node);
 
 	pr_info("uck: receiving process pid=%u from node %u "
-		"(%llu VMAs, %u FDs)\n",
+		"(%llu VMAs, %u FDs, %u threads)\n",
 		inc->hdr.pid, inc->hdr.src_node,
-		inc->hdr.nr_vmas, inc->hdr.nr_fds);
+		inc->hdr.nr_vmas, inc->hdr.nr_fds, inc->hdr.nr_threads);
 
 	/* Now receive page data and done marker */
-	while (1) {
-		ret = uck_sock_recv(client, &msg, sizeof(msg));
-		if (ret < 0)
-			break;
+	{
+		bool got_done = false;
 
-		if (msg.type == UCK_MSG_PROC_PAGES) {
-			/* Grow pages array if needed */
-			if (inc->nr_pages >= inc->pages_capacity) {
-				int new_cap = inc->pages_capacity * 2;
-				void *new_arr;
-				new_arr = kvmalloc_array(new_cap,
-							  sizeof(inc->pages[0]),
-							  GFP_KERNEL);
-				if (!new_arr)
-					break;
-				memcpy(new_arr, inc->pages,
-				       inc->nr_pages * sizeof(inc->pages[0]));
-				kvfree(inc->pages);
-				inc->pages = new_arr;
-				inc->pages_capacity = new_cap;
-			}
-
-			inc->pages[inc->nr_pages].addr = msg.page_offset;
-			ret = uck_sock_recv(client,
-					    inc->pages[inc->nr_pages].data,
-					    PAGE_SIZE);
+		while (1) {
+			ret = uck_sock_recv(client, &msg, sizeof(msg));
 			if (ret < 0)
 				break;
-			inc->nr_pages++;
-		} else if (msg.type == UCK_MSG_MIGRATE_DONE) {
-			pr_info("uck: received %d pages for migrated process\n",
-				inc->nr_pages);
-			break;
-		} else {
-			pr_warn("uck: unexpected msg type %u during migration\n",
-				msg.type);
-			break;
+
+			if (msg.type == UCK_MSG_PROC_PAGES) {
+				if (msg.payload_len != PAGE_SIZE) {
+					pr_err("uck: migrate bad page payload len %u\n",
+					       msg.payload_len);
+					crc_err = true;
+					break;
+				}
+				/* Grow pages array if needed */
+				if (inc->nr_pages >= inc->pages_capacity) {
+					int new_cap = inc->pages_capacity * 2;
+					void *new_arr;
+					new_arr = kvmalloc_array(new_cap,
+								 sizeof(inc->pages[0]),
+								 GFP_KERNEL);
+					if (!new_arr)
+						break;
+					memcpy(new_arr, inc->pages,
+					       inc->nr_pages * sizeof(inc->pages[0]));
+					kvfree(inc->pages);
+					inc->pages = new_arr;
+					inc->pages_capacity = new_cap;
+				}
+
+				inc->pages[inc->nr_pages].addr = msg.page_offset;
+				ret = uck_sock_recv(client,
+						    inc->pages[inc->nr_pages].data,
+						    PAGE_SIZE);
+				if (ret < 0)
+					break;
+
+				if (msg.flags != 0) {
+					u32 pcrc = crc32(
+						0,
+						(const u8 *)inc->pages[inc->nr_pages].data,
+						PAGE_SIZE);
+					if (pcrc == 0)
+						pcrc = 1;
+					if (pcrc != msg.flags) {
+						pr_err("uck: migration CRC32 mismatch on page 0x%lx (expected 0x%08x, got 0x%08x)\n",
+						       inc->pages[inc->nr_pages].addr,
+						       msg.flags, pcrc);
+						crc_err = true;
+						break;
+					}
+				}
+				inc->nr_pages++;
+			} else if (msg.type == UCK_MSG_MIGRATE_DONE) {
+				pr_info("uck: received %d pages for migrated process\n",
+					inc->nr_pages);
+				got_done = true;
+				break;
+			} else {
+				pr_warn("uck: unexpected msg type %u during migration\n",
+					msg.type);
+				break;
+			}
+		}
+
+		if (!got_done || crc_err) {
+			pr_err("uck: %s for pid %d — aborting\n",
+			       crc_err ? "migration CRC32 mismatch" :
+					 "incomplete migration transfer",
+			       inc->hdr.pid);
+			uck_audit_log("migration",
+				      "%s for pid %d — aborted",
+				      crc_err ? "CRC32 mismatch" :
+						"incomplete transfer",
+				      inc->hdr.pid);
+			atomic_long_inc(&uck_state.err_migrate);
+			uck_migrate_send_reply(client, UCK_MSG_MIGRATE_ABORT, 1);
+			uck_free_incoming(inc);
+			return;
 		}
 	}
 
-	/* Verify CRC32 integrity of received state */
+	/* Verify CRC32 integrity of full serialized state */
 	if (inc->hdr.crc32 != 0) {
-		u32 computed_crc = crc32(0, (const u8 *)&inc->hdr,
-					 offsetof(struct uck_proc_state_hdr,
-						  crc32));
-		if (computed_crc != inc->hdr.crc32) {
+		u32 expected_crc = inc->hdr.crc32;
+		u32 computed_crc;
+
+		inc->hdr.crc32 = 0;
+		computed_crc = crc32(0, (const u8 *)&inc->hdr,
+				     sizeof(inc->hdr));
+		if (inc->state_len > 0 && inc->state_buf)
+			computed_crc = crc32(computed_crc,
+					     (const u8 *)inc->state_buf,
+					     inc->state_len);
+		inc->hdr.crc32 = expected_crc;
+
+		if (computed_crc != expected_crc) {
 			pr_err("uck: migration CRC32 mismatch for pid %d "
 			       "(expected 0x%08x, got 0x%08x)\n",
-			       inc->hdr.pid, inc->hdr.crc32, computed_crc);
+			       inc->hdr.pid, expected_crc, computed_crc);
 			uck_audit_log("migration",
 				      "CRC32 mismatch for pid %d — aborting",
 				      inc->hdr.pid);
 			atomic_long_inc(&uck_state.err_migrate);
+			uck_migrate_send_reply(client, UCK_MSG_MIGRATE_ABORT, 1);
+			uck_free_incoming(inc);
 			return;
 		}
 	}
 
 	/* Restore the process */
-	uck_launch_restored_process(inc);
+	ret = uck_launch_restored_process(inc);
+	if (ret < 0) {
+		atomic_long_inc(&uck_state.err_migrate);
+		uck_migrate_send_reply(client, UCK_MSG_MIGRATE_FAIL, 1);
+		uck_free_incoming(inc);
+		return;
+	}
 
+	atomic_long_inc(&uck_state.total_migrations);
+	uck_migrate_send_reply(client, UCK_MSG_MIGRATE_DONE, 0);
 	uck_audit_log("migration", "pid %d migration from node %u complete",
 		      inc->hdr.pid, inc->hdr.src_node);
 
@@ -279,8 +369,10 @@ void uck_handle_migrate_request(struct socket *client, struct uck_msg_hdr *hdr)
 	struct uck_msg_hdr resp;
 
 	memset(&resp, 0, sizeof(resp));
-	resp.type = UCK_MSG_MIGRATE_ACCEPT;
+	resp.type = uck_quorum_is_degraded() ? UCK_MSG_MIGRATE_REJECT
+					   : UCK_MSG_MIGRATE_ACCEPT;
 	resp.src_node = uck_state.local_node.node_id;
+	resp.epoch = uck_state.cluster_epoch;
 
 	uck_sock_send(client, &resp, sizeof(resp));
 }

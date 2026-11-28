@@ -9,6 +9,7 @@
 #include <linux/moduleparam.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
+#include <linux/spinlock.h>
 
 #include "uck_internal.h"
 
@@ -18,6 +19,13 @@ module_param(uck_max_pages_pct, ulong, 0644);
 MODULE_PARM_DESC(uck_max_pages_pct,
 		 "Max percentage of system memory for UCK pages (default 80)");
 
+/* Optional explicit page limit override (0 = calculate from percentage) */
+static unsigned long uck_max_pages_override = 0;
+module_param_named(max_pages, uck_max_pages_override, ulong, 0644);
+MODULE_PARM_DESC(max_pages,
+		 "Explicit max UCK pages override (0 = use percentage)");
+
+static DEFINE_SPINLOCK(uck_memctl_lock);
 static unsigned long uck_warn_pct_70 = 0;
 static unsigned long uck_warn_pct_80 = 0;
 static unsigned long uck_warn_pct_90 = 0;
@@ -25,19 +33,28 @@ static unsigned long uck_warn_pct_90 = 0;
 bool uck_memctl_can_alloc(unsigned int nr_pages)
 {
 	u64 current_pages, max_pages;
+	unsigned long override_pages = READ_ONCE(uck_max_pages_override);
+	unsigned long flags;
 
-	if (uck_state.max_pages_total == 0) {
+	spin_lock_irqsave(&uck_memctl_lock, flags);
+
+	if (override_pages > 0) {
+		uck_state.max_pages_total = override_pages;
+		uck_state.max_pages = override_pages;
+	} else if (uck_state.max_pages_total == 0) {
 		/* Calculate based on system memory */
 		struct sysinfo si;
 		si_meminfo(&si);
 		uck_state.max_pages_total =
 			si.totalram * uck_max_pages_pct / 100;
+		uck_state.max_pages = uck_state.max_pages_total;
 	}
 
 	max_pages = uck_state.max_pages_total;
 	current_pages = uck_state.current_pages_total;
 
 	if (current_pages + nr_pages > max_pages) {
+		spin_unlock_irqrestore(&uck_memctl_lock, flags);
 		atomic_long_inc(&uck_state.err_page_fetch);
 		uck_audit_log("memctl",
 			      "page allocation denied: %llu + %u > %llu limit",
@@ -60,16 +77,24 @@ bool uck_memctl_can_alloc(unsigned int nr_pages)
 		pr_info("uck_memctl: 70%% memory watermark reached\n");
 	}
 
+	spin_unlock_irqrestore(&uck_memctl_lock, flags);
 	return true;
 }
 
 void uck_memctl_account_alloc(unsigned int nr_pages)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&uck_memctl_lock, flags);
 	uck_state.current_pages_total += nr_pages;
+	spin_unlock_irqrestore(&uck_memctl_lock, flags);
 }
 
 void uck_memctl_account_free(unsigned int nr_pages)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&uck_memctl_lock, flags);
 	if (uck_state.current_pages_total >= nr_pages)
 		uck_state.current_pages_total -= nr_pages;
 	else
@@ -86,14 +111,22 @@ void uck_memctl_account_free(unsigned int nr_pages)
 		else if (cur < max * 90 / 100)
 			uck_warn_pct_90 = 0;
 	}
+	spin_unlock_irqrestore(&uck_memctl_lock, flags);
 }
 
 int uck_memctl_init(void)
 {
+	struct sysinfo si;
+	unsigned long override_pages = READ_ONCE(uck_max_pages_override);
+
+	si_meminfo(&si);
 	uck_state.current_pages_total = 0;
-	uck_state.max_pages_total = 0;  /* calculated on first alloc */
+	uck_state.max_pages_total = override_pages ? override_pages :
+		(si.totalram * uck_max_pages_pct / 100);
+	uck_state.max_pages = uck_state.max_pages_total;
 	pr_info("uck_memctl: memory overcommit protection initialized "
-		"(limit=%lu%%)\n", uck_max_pages_pct);
+		"(limit=%lu%%, max_pages=%llu)\n",
+		uck_max_pages_pct, uck_state.max_pages_total);
 	return 0;
 }
 

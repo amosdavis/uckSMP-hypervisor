@@ -16,6 +16,11 @@
 #include <linux/mutex.h>
 #include <linux/uaccess.h>
 #include <linux/highmem.h>
+#include <linux/capability.h>
+#include <linux/topology.h>
+#include <linux/ktime.h>
+#include <linux/pagemap.h>
+#include <linux/math64.h>
 
 #include "uck.h"
 #include "uck_internal.h"
@@ -33,6 +38,91 @@ static struct device *uck_device;
 /* Global UCK state */
 struct uck_state uck_state;
 
+/* Module parameters (kept separate from uck_state so memset doesn't wipe them) */
+static char uck_enabled_subsys[128] = "all";
+module_param_string(enabled_subsys, uck_enabled_subsys,
+		    sizeof(uck_enabled_subsys), 0444);
+MODULE_PARM_DESC(enabled_subsys,
+		 "Comma-separated enabled subsystems or 'all'");
+
+static bool uck_tls_enabled = true;
+module_param_named(tls_enabled, uck_tls_enabled, bool, 0644);
+MODULE_PARM_DESC(tls_enabled,
+		 "Enable/require userspace TLS proxy (uck_netd)");
+
+bool uck_tls_is_enabled(void)
+{
+	return READ_ONCE(uck_tls_enabled);
+}
+
+static bool uck_subsys_enabled(const char *name)
+{
+	const char *p = uck_enabled_subsys;
+	size_t nlen;
+
+	if (!p || !*p || strcmp(p, "all") == 0)
+		return true;
+
+	nlen = strlen(name);
+	while (*p) {
+		const char *comma = strchr(p, ',');
+		size_t len = comma ? (size_t)(comma - p) : strlen(p);
+
+		if (len == nlen && strncmp(p, name, len) == 0)
+			return true;
+		if (!comma)
+			break;
+		p = comma + 1;
+	}
+	return false;
+}
+
+static void uck_generic_notify(enum uck_event event, void *data)
+{
+	(void)data;
+	pr_debug("uck: subsystem event %d\n", (int)event);
+}
+
+static struct uck_subsystem uck_subsys_core = {
+	.name = "core", .priority = 0, .notify = uck_generic_notify,
+};
+static struct uck_subsystem uck_subsys_heartbeat = {
+	.name = "heartbeat", .priority = 10, .notify = uck_generic_notify,
+};
+static struct uck_subsystem uck_subsys_quorum = {
+	.name = "quorum", .priority = 20, .notify = uck_generic_notify,
+};
+static struct uck_subsystem uck_subsys_memctl = {
+	.name = "memctl", .priority = 30, .notify = uck_generic_notify,
+};
+static struct uck_subsystem uck_subsys_exec = {
+	.name = "exec", .priority = 40, .notify = uck_generic_notify,
+};
+static struct uck_subsystem uck_subsys_hyper = {
+	.name = "hyper", .priority = 50, .notify = uck_generic_notify,
+};
+static struct uck_subsystem uck_subsys_futex = {
+	.name = "futex", .priority = 60, .notify = uck_generic_notify,
+};
+static struct uck_subsystem uck_subsys_cgroup = {
+	.name = "cgroup", .priority = 70, .notify = uck_generic_notify,
+};
+static struct uck_subsystem uck_subsys_loadbal = {
+	.name = "loadbal", .priority = 80, .notify = uck_generic_notify,
+};
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+static char *uck_devnode(const struct device *dev, umode_t *mode)
+#else
+static char *uck_devnode(struct device *dev, umode_t *mode)
+#endif
+{
+	(void)dev;
+	if (mode)
+		*mode = 0666;
+	return NULL;
+}
+
 /* ---- Page fault handler ---- */
 
 static void uck_invalidate_remote_copies(struct uck_region *region,
@@ -49,6 +139,7 @@ static vm_fault_t uck_fault(struct vm_fault *vmf)
 	void *kaddr;
 	int ret;
 	bool is_write;
+	u64 start_ns;
 
 	if (!region)
 		return VM_FAULT_SIGBUS;
@@ -67,24 +158,97 @@ static vm_fault_t uck_fault(struct vm_fault *vmf)
 			    region->info.region_id, page_index,
 			    is_write ? "WRITE" : "READ");
 
+	/*
+	 * Degraded mode (minority partition): serve read faults from the
+	 * local cache only; reject write faults so divergent copies of
+	 * shared pages cannot be created while quorum is lost.
+	 */
+	if (is_write && uck_quorum_is_degraded()) {
+		pr_warn_ratelimited("uck: write fault rejected — "
+				    "cluster degraded\n");
+		atomic_long_inc(&uck_state.err_page_fault);
+		return VM_FAULT_SIGBUS;
+	}
+
+	start_ns = ktime_get_ns();
+
 	mutex_lock(&region->lock);
 
 	/* Look up page in our local cache */
 	entry = uck_page_lookup(region, page_index);
 
-	if (entry && uck_page_get_state(entry) != UCK_PAGE_INVALID) {
+	/* If another thread is currently fetching/transitioning, wait cleanly */
+	if (entry && uck_page_get_state(entry) == UCK_PAGE_IN_TRANSIT) {
+		mutex_unlock(&region->lock);
+		wait_event(entry->waitq,
+			   uck_page_get_state(entry) != UCK_PAGE_IN_TRANSIT);
+		mutex_lock(&region->lock);
+		if (entry->page &&
+		    uck_page_get_state(entry) != UCK_PAGE_INVALID) {
+			if (is_write &&
+			    uck_page_get_state(entry) == UCK_PAGE_SHARED) {
+				atomic_set(&entry->state, UCK_PAGE_IN_TRANSIT);
+				atomic_long_inc(&uck_state.pages_transit);
+				mutex_unlock(&region->lock);
+				uck_invalidate_remote_copies(region,
+							     page_index);
+				mutex_lock(&region->lock);
+				atomic_long_dec(&uck_state.pages_transit);
+				if (!entry->page) {
+					wake_up_all(&entry->waitq);
+					mutex_unlock(&region->lock);
+					return VM_FAULT_NOPAGE;
+				}
+				atomic_long_dec(&uck_state.pages_shared);
+				atomic_set(&entry->state, UCK_PAGE_EXCLUSIVE);
+				atomic_long_inc(&uck_state.pages_exclusive);
+				entry->owner_node =
+					uck_state.local_node.node_id;
+				entry->write_mapped = true;
+				wake_up_all(&entry->waitq);
+			}
+			page = entry->page;
+			get_page(page);
+			mutex_unlock(&region->lock);
+			vmf->page = page;
+			return 0;
+		}
+		mutex_unlock(&region->lock);
+		return VM_FAULT_SIGBUS;
+	}
+
+	if (entry && entry->page &&
+	    uck_page_get_state(entry) != UCK_PAGE_INVALID) {
 		if (is_write && uck_page_get_state(entry) == UCK_PAGE_SHARED) {
 			/*
 			 * Write fault on a SHARED page: transition to
-			 * EXCLUSIVE state. Must invalidate copies on
-			 * other nodes before allowing the write.
+			 * EXCLUSIVE state. Release region->lock while sending
+			 * synchronous invalidations to avoid distributed
+			 * deadlocks.
 			 */
+			atomic_set(&entry->state, UCK_PAGE_IN_TRANSIT);
+			atomic_long_inc(&uck_state.pages_transit);
+			mutex_unlock(&region->lock);
+
 			uck_invalidate_remote_copies(region, page_index);
+
+			mutex_lock(&region->lock);
+			atomic_long_dec(&uck_state.pages_transit);
+			if (!entry->page) {
+				atomic_set(&entry->state, UCK_PAGE_INVALID);
+				wake_up_all(&entry->waitq);
+				mutex_unlock(&region->lock);
+				return VM_FAULT_NOPAGE;
+			}
+			atomic_long_dec(&uck_state.pages_shared);
 			atomic_set(&entry->state, UCK_PAGE_EXCLUSIVE);
+			atomic_long_inc(&uck_state.pages_exclusive);
+			entry->owner_node = uck_state.local_node.node_id;
 			entry->write_mapped = true;
 
 			page = entry->page;
 			get_page(page);
+			wake_up_all(&entry->waitq);
 			mutex_unlock(&region->lock);
 			vmf->page = page;
 			return 0;
@@ -107,45 +271,25 @@ static vm_fault_t uck_fault(struct vm_fault *vmf)
 		}
 	}
 
-	/* Check if another CPU is already fetching this page */
-	if (uck_page_get_state(entry) == UCK_PAGE_IN_TRANSIT) {
+	/* Check memory overcommit limits */
+	if (!uck_memctl_can_alloc(1)) {
+		atomic_long_inc(&uck_state.err_page_fault);
+		wake_up_all(&entry->waitq);
 		mutex_unlock(&region->lock);
-		/* Wait for the in-flight fetch to complete */
-		wait_event(entry->waitq,
-			   uck_page_get_state(entry) != UCK_PAGE_IN_TRANSIT);
-		mutex_lock(&region->lock);
-		if (entry->page && uck_page_get_state(entry) != UCK_PAGE_INVALID) {
-			page = entry->page;
-			get_page(page);
-			mutex_unlock(&region->lock);
-			vmf->page = page;
-			return 0;
-		}
+		return VM_FAULT_OOM;
+	}
+
+	/* Allocate a NUMA-local page */
+	page = alloc_pages_node(numa_node_id(), GFP_KERNEL | __GFP_ZERO, 0);
+	if (!page) {
+		wake_up_all(&entry->waitq);
 		mutex_unlock(&region->lock);
-		return VM_FAULT_SIGBUS;
+		return VM_FAULT_OOM;
 	}
 
 	/* Mark page as in-transit before releasing lock */
-	uck_page_try_set_state(entry, UCK_PAGE_INVALID, UCK_PAGE_IN_TRANSIT);
-
-	/* Check memory overcommit limits */
-	if (!uck_memctl_can_alloc(1)) {
-		uck_page_try_set_state(entry, UCK_PAGE_IN_TRANSIT,
-				       UCK_PAGE_INVALID);
-		wake_up_all(&entry->waitq);
-		mutex_unlock(&region->lock);
-		return VM_FAULT_OOM;
-	}
-
-	/* Allocate a local page */
-	page = alloc_page(GFP_KERNEL | __GFP_ZERO);
-	if (!page) {
-		uck_page_try_set_state(entry, UCK_PAGE_IN_TRANSIT,
-				       UCK_PAGE_INVALID);
-		wake_up_all(&entry->waitq);
-		mutex_unlock(&region->lock);
-		return VM_FAULT_OOM;
-	}
+	atomic_set(&entry->state, UCK_PAGE_IN_TRANSIT);
+	atomic_long_inc(&uck_state.pages_transit);
 
 	mutex_unlock(&region->lock);
 
@@ -161,28 +305,54 @@ static vm_fault_t uck_fault(struct vm_fault *vmf)
 		mutex_lock(&region->lock);
 		nr_prefetch = uck_build_prefetch_list(region, page_index,
 						      prefetch,
-						      UCK_PREFETCH_WINDOW);
+						      UCK_BATCH_MAX_PAGES);
 		mutex_unlock(&region->lock);
 
 		if (nr_prefetch > 1) {
 			ret = uck_net_fetch_pages_batch(region, prefetch,
 							nr_prefetch);
-			/* Check if faulting page was fetched */
 			if (ret > 0) {
+				if (is_write)
+					uck_invalidate_remote_copies(
+						region, page_index);
+
 				mutex_lock(&region->lock);
 				entry = uck_page_lookup(region, page_index);
 				if (entry && entry->page) {
 					__free_page(page);
 					page = entry->page;
 					get_page(page);
-					if (is_write) {
-						uck_invalidate_remote_copies(
-							region, page_index);
+					if (is_write &&
+					    uck_page_get_state(entry) ==
+						    UCK_PAGE_SHARED) {
+						atomic_long_dec(
+							&uck_state.pages_shared);
 						atomic_set(&entry->state,
-							UCK_PAGE_EXCLUSIVE);
+							   UCK_PAGE_EXCLUSIVE);
+						atomic_long_inc(
+							&uck_state.pages_exclusive);
+						entry->owner_node =
+							uck_state.local_node.node_id;
 						entry->write_mapped = true;
 					}
+					wake_up_all(&entry->waitq);
 					mutex_unlock(&region->lock);
+					{
+						u64 elapsed_us = div_u64(
+							ktime_get_ns() - start_ns,
+							1000);
+						unsigned long thresh = 16;
+						int bucket = 0;
+						while (bucket < 7 &&
+						       elapsed_us >= thresh) {
+							thresh <<= 1;
+							bucket++;
+						}
+						atomic_long_inc(
+							&uck_state.latency_hist[bucket]);
+					}
+					uck_subsys_notify_all(
+						UCK_EVENT_PAGE_FAULT, region);
 					vmf->page = page;
 					return 0;
 				}
@@ -197,43 +367,66 @@ static vm_fault_t uck_fault(struct vm_fault *vmf)
 	}
 
 	if (ret < 0) {
-		/* Network fetch failed - if we're the owner, page is just zero */
-		if (region->info.owner_node == uck_state.local_node.node_id) {
-			ret = 0;
-		} else {
-			pr_err("uck: fetch page %lu from owner failed: %d\n",
-			       page_index, ret);
-			uck_page_try_set_state(entry, UCK_PAGE_IN_TRANSIT,
-					       UCK_PAGE_INVALID);
-			wake_up_all(&entry->waitq);
-			__free_page(page);
-			return VM_FAULT_SIGBUS;
-		}
+		pr_err("uck: fetch page %lu from owner failed: %d\n",
+		       page_index, ret);
+		atomic_long_inc(&uck_state.err_page_fetch);
+		atomic_long_inc(&uck_state.err_page_fault);
+
+		mutex_lock(&region->lock);
+		atomic_long_dec(&uck_state.pages_transit);
+		atomic_set(&entry->state, UCK_PAGE_INVALID);
+		wake_up_all(&entry->waitq);
+		mutex_unlock(&region->lock);
+
+		__free_page(page);
+		return VM_FAULT_SIGBUS;
 	}
+
+	if (is_write)
+		uck_invalidate_remote_copies(region, page_index);
 
 	SetPageUptodate(page);
 
+	/* Record latency histogram bucket */
+	{
+		u64 elapsed_us = div_u64(ktime_get_ns() - start_ns, 1000);
+		unsigned long thresh = 16;
+		int bucket = 0;
+
+		while (bucket < 7 && elapsed_us >= thresh) {
+			thresh <<= 1;
+			bucket++;
+		}
+		atomic_long_inc(&uck_state.latency_hist[bucket]);
+	}
+
 	mutex_lock(&region->lock);
+	atomic_long_dec(&uck_state.pages_transit);
 	entry->page = page;
 	if (is_write) {
 		atomic_set(&entry->state, UCK_PAGE_EXCLUSIVE);
+		atomic_long_inc(&uck_state.pages_exclusive);
+		entry->owner_node = uck_state.local_node.node_id;
 		entry->write_mapped = true;
 	} else {
 		atomic_set(&entry->state, UCK_PAGE_SHARED);
+		atomic_long_inc(&uck_state.pages_shared);
 		entry->write_mapped = false;
 	}
+	atomic_long_inc(&uck_state.total_pages);
 	get_page(page);
 	uck_memctl_account_alloc(1);
 	wake_up_all(&entry->waitq);
 	mutex_unlock(&region->lock);
 
+	uck_subsys_notify_all(UCK_EVENT_PAGE_FAULT, region);
 	vmf->page = page;
 	return 0;
 }
 
 /*
  * Invalidate remote copies of a page before allowing a local write.
- * Sends UCK_MSG_INVALIDATE to all nodes that might have a copy.
+ * Sends UCK_MSG_INVALIDATE synchronously to all alive peers.
  */
 static void uck_invalidate_remote_copies(struct uck_region *region,
 					  pgoff_t page_index)
@@ -246,12 +439,13 @@ static void uck_invalidate_remote_copies(struct uck_region *region,
 	inv.src_node = uck_state.local_node.node_id;
 	inv.region_id = region->info.region_id;
 	inv.page_offset = (u64)page_index << PAGE_SHIFT;
+	inv.epoch = uck_state.cluster_epoch;
 
 	for (i = 0; i < uck_state.num_nodes; i++) {
 		struct uck_remote_node *node = &uck_state.nodes[i];
 		if (!node->alive)
 			continue;
-		uck_net_send_to_node(node->info.node_id, &inv, sizeof(inv));
+		uck_net_invalidate_on_node(node->info.node_id, &inv);
 	}
 }
 
@@ -262,6 +456,7 @@ static vm_fault_t uck_page_mkwrite(struct vm_fault *vmf)
 	unsigned long offset;
 	pgoff_t page_index;
 	struct uck_page_entry *entry;
+	bool need_inval = false;
 
 	if (!region)
 		return VM_FAULT_SIGBUS;
@@ -272,15 +467,47 @@ static vm_fault_t uck_page_mkwrite(struct vm_fault *vmf)
 	pr_info_ratelimited("uck: page_mkwrite region %llu page %lu\n",
 			    region->info.region_id, page_index);
 
+	if (uck_quorum_is_degraded()) {
+		atomic_long_inc(&uck_state.err_page_fault);
+		return VM_FAULT_SIGBUS;
+	}
+
 	mutex_lock(&region->lock);
 	entry = uck_page_lookup(region, page_index);
-	if (entry && uck_page_get_state(entry) == UCK_PAGE_SHARED) {
-		uck_invalidate_remote_copies(region, page_index);
-		atomic_set(&entry->state, UCK_PAGE_EXCLUSIVE);
-		entry->write_mapped = true;
+	if (!entry || !entry->page || entry->page != vmf->page ||
+	    uck_page_get_state(entry) == UCK_PAGE_INVALID) {
+		mutex_unlock(&region->lock);
+		return VM_FAULT_NOPAGE;
+	}
+	if (uck_page_get_state(entry) == UCK_PAGE_SHARED) {
+		atomic_set(&entry->state, UCK_PAGE_IN_TRANSIT);
+		atomic_long_inc(&uck_state.pages_transit);
+		need_inval = true;
 	}
 	mutex_unlock(&region->lock);
 
+	if (need_inval) {
+		uck_invalidate_remote_copies(region, page_index);
+
+		mutex_lock(&region->lock);
+		atomic_long_dec(&uck_state.pages_transit);
+		entry = uck_page_lookup(region, page_index);
+		if (!entry || !entry->page || entry->page != vmf->page) {
+			if (entry)
+				wake_up_all(&entry->waitq);
+			mutex_unlock(&region->lock);
+			return VM_FAULT_NOPAGE;
+		}
+		atomic_long_dec(&uck_state.pages_shared);
+		atomic_set(&entry->state, UCK_PAGE_EXCLUSIVE);
+		atomic_long_inc(&uck_state.pages_exclusive);
+		entry->owner_node = uck_state.local_node.node_id;
+		entry->write_mapped = true;
+		wake_up_all(&entry->waitq);
+		mutex_unlock(&region->lock);
+	}
+
+	lock_page(vmf->page);
 	return VM_FAULT_LOCKED;
 }
 
@@ -298,6 +525,7 @@ static int uck_open(struct inode *inode, struct file *filp)
 
 static int uck_release(struct inode *inode, struct file *filp)
 {
+	uck_execd_release(filp);
 	return 0;
 }
 
@@ -329,10 +557,21 @@ static int uck_mmap(struct file *filp, struct vm_area_struct *vma)
 		return -EINVAL;
 	}
 
+	if (!uck_region_check_access(region, (vma->vm_flags & VM_WRITE) != 0)) {
+		uck_audit_log("acl", "region %llu access denied for uid=%u",
+			      region_id, __kuid_val(current_uid()));
+		return -EACCES;
+	}
+
 	/* Don't pre-populate - let faults handle it */
 	uck_vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY | VM_IO);
 	vma->vm_ops = &uck_vm_ops;
 	vma->vm_private_data = region;
+
+	mutex_lock(&region->lock);
+	region->mapping = file_inode(filp)->i_mapping;
+	region->mmap_pgoff = vma->vm_pgoff;
+	mutex_unlock(&region->lock);
 
 	pr_info("uck: mmap region %llu, size %lu\n", region_id, size);
 	return 0;
@@ -345,6 +584,52 @@ static long uck_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	if (!uck_ratelimit_check_ioctl()) {
 		pr_warn_ratelimited("uck: ioctl rate limit exceeded\n");
 		return -EBUSY;
+	}
+
+	/*
+	 * Quorum-degraded (minority partition) mode: allow read-only
+	 * operations only. Write-type operations that mutate cluster or
+	 * region state are fenced until quorum is restored, preventing
+	 * split-brain divergence.
+	 */
+	switch (cmd) {
+	case UCK_IOC_CREATE_REGION:
+	case UCK_IOC_JOIN_REGION:
+	case UCK_IOC_MIGRATE_PROC:
+	case UCK_IOC_REMOTE_EXEC:
+	case UCK_IOC_ENABLE_SMP:
+	case UCK_IOC_FUTEX:
+	case UCK_IOC_NODE_LEAVE:
+	case UCK_IOC_SET_REGION_ACL:
+		if (uck_quorum_is_degraded()) {
+			pr_warn_ratelimited("uck: ioctl cmd %u rejected — "
+					    "cluster degraded (no quorum)\n", cmd);
+			uck_audit_log("quorum",
+				      "ioctl cmd %u rejected in degraded mode",
+				      cmd);
+			return -EACCES;
+		}
+		break;
+	default:
+		break;
+	}
+
+	switch (cmd) {
+	case UCK_IOC_SET_NODE:
+	case UCK_IOC_ADD_NODE:
+	case UCK_IOC_NODE_LEAVE:
+	case UCK_IOC_FORCE_NODE_STATE:
+	case UCK_IOC_EXECD_POLL:
+		if (!capable(CAP_SYS_ADMIN)) {
+			atomic_long_inc(&uck_state.err_auth);
+			uck_audit_log("auth",
+				      "unprivileged admin ioctl cmd %u denied (uid=%u)",
+				      cmd, __kuid_val(current_uid()));
+			return -EPERM;
+		}
+		break;
+	default:
+		break;
 	}
 
 	switch (cmd) {
@@ -362,8 +647,10 @@ static long uck_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		ret = uck_net_start_listener(info.port);
 		if (ret == 0) {
 			/* Start heartbeat and load balancer after listener */
-			uck_heartbeat_init();
-			uck_loadbal_init();
+			if (uck_subsys_enabled("heartbeat"))
+				uck_heartbeat_init();
+			if (uck_subsys_enabled("loadbal"))
+				uck_loadbal_init();
 		}
 		break;
 	}
@@ -491,6 +778,70 @@ static long uck_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		break;
 	}
 
+	case UCK_IOC_SET_REGION_ACL: {
+		struct uck_region_acl acl;
+		struct uck_region *region;
+
+		if (copy_from_user(&acl, (void __user *)arg, sizeof(acl)))
+			return -EFAULT;
+		mutex_lock(&uck_state.lock);
+		region = uck_find_region(acl.region_id);
+		if (!region) {
+			mutex_unlock(&uck_state.lock);
+			return -ENOENT;
+		}
+		if (__kuid_val(current_uid()) != 0 &&
+		    __kuid_val(current_uid()) != region->acl.owner_uid) {
+			mutex_unlock(&uck_state.lock);
+			return -EACCES;
+		}
+		mutex_lock(&region->lock);
+		region->acl = acl;
+		mutex_unlock(&region->lock);
+		mutex_unlock(&uck_state.lock);
+		uck_audit_log("acl", "updated region %llu ACL mode=0%o",
+			      acl.region_id, acl.mode);
+		break;
+	}
+
+	case UCK_IOC_GET_STATUS: {
+		struct uck_node_info info;
+		mutex_lock(&uck_state.lock);
+		info = uck_state.local_node;
+		if (uck_quorum_is_degraded())
+			info.flags |= UCK_NODE_FLAG_SUSPECT;
+		else if (uck_state.initialized)
+			info.flags |= UCK_NODE_FLAG_ALIVE;
+		mutex_unlock(&uck_state.lock);
+		if (copy_to_user((void __user *)arg, &info, sizeof(info)))
+			return -EFAULT;
+		break;
+	}
+
+	case UCK_IOC_FORCE_NODE_STATE: {
+		struct uck_node_info info;
+		if (copy_from_user(&info, (void __user *)arg, sizeof(info)))
+			return -EFAULT;
+		ret = uck_force_node_state(&info);
+		break;
+	}
+
+	case UCK_IOC_EXECD_POLL: {
+		struct uck_execd_req ereq;
+
+		if (copy_from_user(&ereq, (void __user *)arg, sizeof(ereq)))
+			return -EFAULT;
+		ereq.command[sizeof(ereq.command) - 1] = '\0';
+		ereq.workdir[sizeof(ereq.workdir) - 1] = '\0';
+		ret = uck_execd_poll(&ereq, filp);
+		if (ret == 0) {
+			if (copy_to_user((void __user *)arg, &ereq,
+					 sizeof(ereq)))
+				return -EFAULT;
+		}
+		break;
+	}
+
 	default:
 		ret = -ENOTTY;
 	}
@@ -516,6 +867,7 @@ static int __init uck_init(void)
 
 	memset(&uck_state, 0, sizeof(uck_state));
 	mutex_init(&uck_state.lock);
+	uck_state.last_prefetch_window = UCK_PREFETCH_WINDOW;
 
 	/* Allocate char device number */
 	ret = alloc_chrdev_region(&uck_devno, 0, 1, UCK_DEVICE_NAME);
@@ -540,6 +892,7 @@ static int __init uck_init(void)
 		pr_err("uck: failed to create class\n");
 		goto err_class;
 	}
+	uck_class->devnode = uck_devnode;
 
 	uck_device = device_create(uck_class, NULL, uck_devno, NULL,
 				   UCK_DEVICE_NAME);
@@ -552,31 +905,63 @@ static int __init uck_init(void)
 	pr_info("uck: module loaded, /dev/%s created (major %d)\n",
 		UCK_DEVICE_NAME, MAJOR(uck_devno));
 
+	/* Detect CPU features via HAL and sync module params */
+	uck_state.local_cpu_features = (u64)uck_arch_detect_features();
+	uck_state.tls_enabled = uck_tls_enabled;
+	pr_info("uck: HAL arch=%s cpu_features=0x%llx\n",
+		uck_arch_name(), uck_state.local_cpu_features);
+
+	/* Initialize subsystem registry */
+	uck_subsys_init();
+	uck_subsys_register(&uck_subsys_core);
+	if (uck_subsys_enabled("heartbeat"))
+		uck_subsys_register(&uck_subsys_heartbeat);
+
 	/* Create /proc/uck */
 	uck_sysinfo_init();
 
-	/* Initialize exec subsystem */
-	uck_exec_init();
-
-	/* Initialize hypervisor layer */
-	ret = uck_hyper_init();
-	if (ret < 0)
-		pr_warn("uck: hypervisor init failed: %d (non-fatal)\n", ret);
-
-	/* Initialize distributed futex */
-	uck_futex_init();
-
-	/* Initialize cgroup accounting */
-	uck_cgroup_init();
+	/* Security hardening subsystems (always active for core safety) */
+	uck_audit_init();
+	uck_ratelimit_init();
+	uck_quorum_init();
+	if (uck_subsys_enabled("quorum"))
+		uck_subsys_register(&uck_subsys_quorum);
+	uck_memctl_init();
+	if (uck_subsys_enabled("memctl"))
+		uck_subsys_register(&uck_subsys_memctl);
 
 	/* Initialize RDMA transport (falls back to TCP if unavailable) */
 	uck_rdma_init();
 
-	/* Security hardening subsystems */
-	uck_audit_init();
-	uck_ratelimit_init();
-	uck_quorum_init();
-	uck_memctl_init();
+	/* Initialize optional execution, SMP, futex, cgroup subsystems */
+	if (uck_subsys_enabled("exec")) {
+		uck_exec_init();
+		uck_subsys_register(&uck_subsys_exec);
+	} else {
+		mutex_init(&uck_state.jobs_lock);
+	}
+
+	if (uck_subsys_enabled("hyper")) {
+		ret = uck_hyper_init();
+		if (ret < 0)
+			pr_warn("uck: hypervisor init failed: %d (non-fatal)\n",
+				ret);
+		else
+			uck_subsys_register(&uck_subsys_hyper);
+	}
+
+	if (uck_subsys_enabled("futex")) {
+		uck_futex_init();
+		uck_subsys_register(&uck_subsys_futex);
+	}
+
+	if (uck_subsys_enabled("cgroup")) {
+		uck_cgroup_init();
+		uck_subsys_register(&uck_subsys_cgroup);
+	}
+
+	if (uck_subsys_enabled("loadbal"))
+		uck_subsys_register(&uck_subsys_loadbal);
 
 	return 0;
 
@@ -591,6 +976,13 @@ err_cdev:
 
 static void __exit uck_exit(void)
 {
+	uck_state.shutting_down = true;
+	uck_subsys_notify_all(UCK_EVENT_SHUTDOWN, NULL);
+
+	/* Graceful departure with process migration if peers are active */
+	if (uck_state.initialized && uck_state.num_nodes > 0)
+		uck_node_leave_graceful();
+
 	uck_memctl_exit();
 	uck_quorum_exit();
 	uck_ratelimit_exit();
@@ -598,12 +990,14 @@ static void __exit uck_exit(void)
 	uck_rdma_exit();
 	uck_cgroup_exit();
 	uck_futex_exit();
+	uck_exec_exit();
 	uck_hyper_stop();
 	uck_loadbal_stop();
 	uck_heartbeat_stop();
 	uck_net_stop();
 	uck_cleanup_regions();
 	uck_sysinfo_exit();
+	uck_subsys_exit();
 
 	device_destroy(uck_class, uck_devno);
 	class_destroy(uck_class);

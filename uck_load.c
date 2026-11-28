@@ -150,6 +150,10 @@ static int uck_loadbal_thread(void *data)
 		if (!uck_state.loadbal_enabled)
 			continue;
 
+		/* Never migrate while quorum is lost (degraded mode) */
+		if (uck_quorum_is_degraded())
+			continue;
+
 		uck_get_cluster_info(&cinfo);
 
 		if (cinfo.num_nodes <= 1)

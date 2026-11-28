@@ -28,6 +28,7 @@ void uck_quorum_check(void)
 	total_configured = uck_state.num_nodes + 1;  /* remotes + self */
 	if (total_configured <= 1) {
 		uck_state.degraded = false;
+		uck_state.quorum_active = true;
 		return;
 	}
 
@@ -41,10 +42,12 @@ void uck_quorum_check(void)
 	if (alive_count < uck_state.quorum_threshold) {
 		if (!uck_state.degraded) {
 			uck_state.degraded = true;
+			uck_state.quorum_active = false;
 			uck_audit_log("quorum",
 				      "lost quorum: %d/%d alive (need %d)",
 				      alive_count, total_configured,
 				      uck_state.quorum_threshold);
+			uck_subsys_notify_all(UCK_EVENT_QUORUM_LOST, NULL);
 			pr_warn("uck: DEGRADED MODE - lost quorum "
 				"(%d/%d nodes alive, need %d)\n",
 				alive_count, total_configured,
@@ -53,9 +56,11 @@ void uck_quorum_check(void)
 	} else {
 		if (uck_state.degraded) {
 			uck_state.degraded = false;
+			uck_state.quorum_active = true;
 			uck_audit_log("quorum",
 				      "quorum restored: %d/%d alive",
 				      alive_count, total_configured);
+			uck_subsys_notify_all(UCK_EVENT_QUORUM_GAINED, NULL);
 			pr_info("uck: quorum restored (%d/%d nodes alive)\n",
 				alive_count, total_configured);
 		}
@@ -99,6 +104,7 @@ int uck_quorum_init(void)
 {
 	uck_state.cluster_epoch = 1;
 	uck_state.degraded = false;
+	uck_state.quorum_active = true;
 	uck_state.quorum_threshold = 1;
 	pr_info("uck_quorum: initialized (quorum_pct=%u%%)\n", uck_quorum_pct);
 	return 0;

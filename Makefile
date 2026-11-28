@@ -12,7 +12,8 @@
 # Install into a node image:
 #   make install DESTDIR=/mnt/node1
 
-KDIR ?= /lib/modules/$(shell uname -r)/build
+KVER ?= $(shell uname -r)
+KDIR ?= /lib/modules/$(KVER)/build
 PWD := $(shell pwd)
 CC ?= gcc
 
@@ -21,10 +22,16 @@ CC ?= gcc
 all: tools
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
 
-tools: uckd uck_test uckctl uck_restore uck_run uck_smp
+tools: uckd uck_test uckctl uck_restore uck_run uck_smp uck_execd uck_netd
 
 uckd: uckd.c uck.h
 	$(CC) -Wall -O2 -o uckd uckd.c
+
+uck_execd: uck_execd.c uck.h
+	$(CC) -Wall -O2 -o uck_execd uck_execd.c
+
+uck_netd: uck_netd.c uck.h
+	$(CC) -Wall -O2 -o uck_netd uck_netd.c
 
 uck_test: uck_test.c uck.h
 	$(CC) -Wall -O2 -o uck_test uck_test.c
@@ -45,13 +52,17 @@ test:
 	$(MAKE) -C tests test
 
 clean:
+	@cp -f tests/go.mod tests/.go.mod.keep 2>/dev/null || true
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
-	rm -f uckd uck_test uckctl uck_restore uck_run uck_smp
+	@mv -f tests/.go.mod.keep tests/go.mod 2>/dev/null || true
+	rm -f uckd uck_test uckctl uck_restore uck_run uck_smp uck_execd uck_netd
 
 install:
 ifdef DESTDIR
-	install -D -m 644 uck.ko $(DESTDIR)/lib/modules/6.1.0-42-amd64/extra/uck.ko
+	install -D -m 644 uck.ko $(DESTDIR)/lib/modules/$(KVER)/extra/uck.ko
 	install -D -m 755 uckd $(DESTDIR)/usr/sbin/uckd
+	install -D -m 755 uck_execd $(DESTDIR)/usr/sbin/uck_execd
+	install -D -m 755 uck_netd $(DESTDIR)/usr/sbin/uck_netd
 	install -D -m 755 uck_test $(DESTDIR)/usr/sbin/uck_test
 	install -D -m 755 uckctl $(DESTDIR)/usr/sbin/uckctl
 	install -D -m 755 uck_restore $(DESTDIR)/usr/sbin/uck_restore

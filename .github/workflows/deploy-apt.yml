@@ -44,6 +44,8 @@ jobs:
         run: |
           chmod +x scripts/build-deb.sh
           scripts/build-deb.sh "${{ steps.version.outputs.version }}"
+          dpkg-deb -c build-deb/ucksmp-dkms_*.deb | grep -E "uck_subsys\.c|arch/x86_64/uck_arch\.c"
+          dpkg-deb -c build-deb/ucksmp-tools_*.deb | grep -E "uck_execd|uck_netd"
 
       - name: Upload deb artifacts
         uses: actions/upload-artifact@v4
@@ -435,6 +437,8 @@ jobs:
                         <li><code>uck_run</code> &mdash; job launcher</li>
                         <li><code>uck_test</code> &mdash; self-test suite</li>
                         <li><code>uck_restore</code> &mdash; checkpoint restore</li>
+                        <li><code>uck_execd</code> &mdash; privilege-separated exec daemon</li>
+                        <li><code>uck_netd</code> &mdash; authenticated TLS/HMAC proxy daemon</li>
                       </ul>
                     </div>
                   </div>

@@ -1,12 +1,86 @@
 package steps
 
 import (
+	"fmt"
+	"os"
+	"runtime"
+	"strconv"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/cucumber/godog"
+	"github.com/uckSMP/tests/helpers"
 )
 
+// TestHelperSubproc is invoked as a child process with dropped UID/GID or
+// fault-isolation (e.g. testing mmap ACL denial or page-fault SIGSEGV/OOM).
+func TestHelperSubproc(t *testing.T) {
+	mode := os.Getenv("UCK_SUBPROC_MODE")
+	if mode == "" {
+		return
+	}
+	if mode == "sleep_mt" {
+		n, _ := strconv.Atoi(os.Getenv("UCK_SUBPROC_THREADS"))
+		if n < 4 {
+			n = 4
+		}
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runtime.LockOSThread()
+				time.Sleep(15 * time.Second)
+			}()
+		}
+		wg.Wait()
+		os.Exit(0)
+	}
+	ridStr := os.Getenv("UCK_SUBPROC_REGION")
+	rid, err := strconv.ParseUint(ridStr, 10, 64)
+	if err != nil {
+		t.Fatalf("invalid region id %q: %v", ridStr, err)
+	}
+	sizeStr := os.Getenv("UCK_SUBPROC_SIZE")
+	size, err := strconv.ParseUint(sizeStr, 10, 64)
+	if err != nil || size == 0 {
+		size = 4096 * 4
+	}
+
+	dev, err := helpers.OpenUCK()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open failed: %v\n", err)
+		os.Exit(2)
+	}
+	defer dev.Close()
+
+	mem, err := dev.MmapRegion(rid, size)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mmap failed: %v\n", err)
+		os.Exit(13) // EACCES / mmap error
+	}
+	defer helpers.MunmapRegion(mem)
+
+	switch mode {
+	case "mmap":
+		os.Exit(0)
+	case "read":
+		_ = mem[0]
+		os.Exit(0)
+	case "overcommit":
+		pages := int(size / 4096)
+		for i := 0; i < pages; i++ {
+			mem[i*4096] = byte(i + 1)
+		}
+		os.Exit(0)
+	}
+}
+
 func TestFeatures(t *testing.T) {
+	if os.Getenv("UCK_SUBPROC_MODE") != "" {
+		return
+	}
 	suite := godog.TestSuite{
 		ScenarioInitializer: InitializeScenario,
 		Options: &godog.Options{

@@ -38,6 +38,15 @@ enum uck_page_state {
 	UCK_PAGE_IN_TRANSIT,      /* Page being transferred between nodes */
 };
 
+/* Node state control flags (for UCK_IOC_FORCE_NODE_STATE / UCK_IOC_GET_STATUS) */
+#define UCK_NODE_FLAG_ALIVE      0x0001
+#define UCK_NODE_FLAG_SUSPECT    0x0002
+#define UCK_NODE_FLAG_DEAD       0x0004
+#define UCK_NODE_FLAG_NO_AVX     0x0008
+#define UCK_NODE_FLAG_MAX_TASKS  0x0010
+#define UCK_NODE_FLAG_HIGH_MEM   0x0020
+#define UCK_NODE_FLAG_REMOVE     0x0040
+
 /* Node identity */
 struct uck_node_info {
 	__u32 node_id;
@@ -171,6 +180,7 @@ enum uck_msg_type {
 	UCK_MSG_FUTEX_WAIT = 60,
 	UCK_MSG_FUTEX_WAKE,
 	UCK_MSG_FUTEX_WAKE_RESP,
+	UCK_MSG_FUTEX_WAKE_ACK,
 
 	/* cgroup accounting */
 	UCK_MSG_CGROUP_STATS = 70,
@@ -276,10 +286,19 @@ struct uck_proc_state_hdr {
 	__u64 r8, r9, r10, r11, r12, r13, r14, r15;
 	__u64 cs, ss;
 
-	/* File descriptors */
+	/* File descriptors & threads */
 	__u32 nr_fds;
-	__u32 _pad;
+	__u32 nr_threads;
 	__u32 crc32;            /* CRC-32 of serialized state */
+};
+
+/* Per-thread register state for multi-threaded migration */
+struct uck_thread_state {
+	__u32 tid;
+	__u64 ip, sp, flags;
+	__u64 ax, bx, cx, dx, si, di, bp;
+	__u64 r8, r9, r10, r11, r12, r13, r14, r15;
+	__u64 cs, ss;
 };
 
 /* VMA descriptor in serialized state */
@@ -325,5 +344,24 @@ struct uck_smp_req {
 #define UCK_IOC_GET_CGROUP     _IOR(UCK_IOC_MAGIC, 13, struct uck_cgroup_stats)
 #define UCK_IOC_SET_REGION_ACL _IOW(UCK_IOC_MAGIC, 14, struct uck_region_acl)
 #define UCK_IOC_FORCE_NODE_STATE _IOW(UCK_IOC_MAGIC, 15, struct uck_node_info)
+#define UCK_IOC_EXECD_POLL     _IOWR(UCK_IOC_MAGIC, 16, struct uck_execd_req)
+
+/*
+ * Job request handed from the kernel to the userspace execution
+ * daemon (uck_execd). The kernel queues jobs destined for the daemon;
+ * the daemon polls with UCK_IOC_EXECD_POLL and executes each job with
+ * dropped privileges, then reports the exit code back via
+ * UCK_IOC_EXECD_POLL with job_id set and report mode.
+ */
+struct uck_execd_req {
+	__u32 job_id;            /* In: 0 = dequeue next pending job.
+				  * Out: job id (0 = none pending). */
+	__u32 report;           /* 0 = dequeue request, 1 = exit code report */
+	__s32 exit_code;        /* Valid when report = 1 */
+	__u32 uid;              /* Requesting user (daemon drops to this) */
+	__u32 gid;
+	char  command[512];
+	char  workdir[256];
+};
 
 #endif /* _UCK_H_ */

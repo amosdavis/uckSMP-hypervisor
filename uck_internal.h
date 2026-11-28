@@ -17,6 +17,8 @@
 #include <linux/ratelimit.h>
 
 #include "uck.h"
+#include "arch/uck_arch.h"
+#include "uck_subsys.h"
 
 /* vm_flags_set() added in kernel 6.3 */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
@@ -71,6 +73,11 @@ struct uck_region {
 	struct mutex lock;
 	bool active;
 	struct uck_region_acl acl;   /* access control */
+	struct address_space *mapping;
+	pgoff_t mmap_pgoff;
+	pgoff_t last_fault_index;
+	int sequential_count;
+	int prefetch_window;
 };
 
 /* Remote node connection */
@@ -86,6 +93,7 @@ struct uck_remote_node {
 	bool alive;
 	u32 missed_heartbeats;       /* consecutive missed heartbeats */
 	u32 cpu_features;            /* CPU feature flags from remote */
+	bool cpu_features_known;     /* true once features received/forced */
 	bool suspect;                /* suspect state before dead */
 
 	/* cgroup stats from this node */
@@ -130,6 +138,8 @@ struct uck_state {
 	struct uck_job_info jobs[UCK_MAX_JOBS];
 	struct mutex jobs_lock;
 	u32 next_job_id;
+	bool execd_registered;   /* userspace exec daemon active? */
+	struct file *execd_file; /* /dev/uck file handle owning execd */
 
 	/* cgroup accounting */
 	struct uck_cgroup_stats local_cgroup_stats;
@@ -189,6 +199,12 @@ struct uck_state {
 
 	/* Graceful shutdown */
 	bool shutting_down;
+
+	/* Runtime tunables & telemetry */
+	unsigned int heartbeat_interval_ms;
+	bool tls_enabled;
+	atomic_long_t total_migrations;
+	int last_prefetch_window;
 };
 
 extern struct uck_state uck_state;
@@ -220,6 +236,9 @@ int uck_sock_send(struct socket *sock, void *buf, int len);
 int uck_sock_recv(struct socket *sock, void *buf, int len);
 int uck_net_send_msg(struct socket *sock, struct uck_msg_hdr *hdr,
 		     void *payload, int payload_len);
+int uck_net_invalidate_on_node(u32 node_id, struct uck_msg_hdr *inv);
+int uck_force_node_state(struct uck_node_info *info);
+bool uck_tls_is_enabled(void);
 
 /* uck_batch.c */
 void uck_handle_batch_page_req(struct socket *client,
@@ -233,6 +252,7 @@ void uck_heartbeat_stop(void);
 void uck_update_local_stats(void);
 void uck_get_cluster_info(struct uck_cluster_info *info);
 void uck_handle_heartbeat(struct socket *client, struct uck_msg_hdr *hdr);
+void uck_compute_hmac(const void *data, size_t len, u8 *out_hmac);
 
 /* uck_sysinfo.c */
 int uck_sysinfo_init(void);
@@ -249,8 +269,11 @@ void uck_loadbal_stop(void);
 
 /* uck_exec.c */
 void uck_exec_init(void);
+void uck_exec_exit(void);
 int uck_submit_remote_exec(struct uck_remote_exec_req *req);
 int uck_query_jobs(struct uck_job_query *query);
+int uck_execd_poll(struct uck_execd_req *req, struct file *filp);
+void uck_execd_release(struct file *filp);
 void uck_handle_exec_req(struct socket *client, struct uck_msg_hdr *hdr);
 void uck_handle_exec_started(struct socket *client, struct uck_msg_hdr *hdr);
 void uck_handle_exec_done(struct socket *client, struct uck_msg_hdr *hdr);
@@ -261,6 +284,7 @@ int uck_hyper_init(void);
 void uck_hyper_stop(void);
 int uck_hyper_register_pid(pid_t pid);
 void uck_hyper_unregister_pid(pid_t pid);
+bool uck_hyper_is_tracked(pid_t pid);
 void uck_hyper_schedule_migration(pid_t child_pid, u32 dest_node);
 
 /* uck_futex.c */
@@ -269,6 +293,8 @@ void uck_futex_exit(void);
 int uck_futex_op(struct uck_futex_req *req);
 void uck_handle_futex_wait(struct socket *client, struct uck_msg_hdr *hdr);
 void uck_handle_futex_wake(struct socket *client, struct uck_msg_hdr *hdr);
+void uck_handle_futex_wake_ack(struct socket *client, struct uck_msg_hdr *hdr);
+void uck_futex_sweep_timeouts(void);
 
 /* uck_cgroup.c */
 int uck_cgroup_init(void);
@@ -284,6 +310,8 @@ bool uck_rdma_available(void);
 
 /* Dynamic join/leave */
 void uck_handle_node_announce(struct socket *client, struct uck_msg_hdr *hdr);
+void uck_handle_node_announce_ack(struct socket *client,
+				  struct uck_msg_hdr *hdr);
 void uck_handle_node_leave(struct socket *client, struct uck_msg_hdr *hdr);
 int uck_node_leave_graceful(void);
 
@@ -303,6 +331,8 @@ int uck_quorum_init(void);
 void uck_quorum_exit(void);
 void uck_quorum_check(void);
 bool uck_quorum_is_degraded(void);
+void uck_epoch_increment(void);
+bool uck_epoch_validate(u32 msg_epoch);
 
 /* uck_memctl.c */
 int uck_memctl_init(void);

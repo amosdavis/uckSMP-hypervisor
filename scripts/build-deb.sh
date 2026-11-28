@@ -28,10 +28,12 @@ cp "${SRCDIR}"/uck_main.c "${SRCDIR}"/uck_region.c "${SRCDIR}"/uck_page.c \
    "${SRCDIR}"/uck_proc.c "${SRCDIR}"/uck_migrate.c "${SRCDIR}"/uck_load.c \
    "${SRCDIR}"/uck_exec.c "${SRCDIR}"/uck_hyper.c "${SRCDIR}"/uck_batch.c \
    "${SRCDIR}"/uck_futex.c "${SRCDIR}"/uck_cgroup.c "${SRCDIR}"/uck_rdma.c \
-   "${SRCDIR}"/uck_join.c \
-   "${SRCDIR}"/uck.h "${SRCDIR}"/uck_internal.h \
+   "${SRCDIR}"/uck_join.c "${SRCDIR}"/uck_audit.c "${SRCDIR}"/uck_ratelimit.c \
+   "${SRCDIR}"/uck_quorum.c "${SRCDIR}"/uck_memctl.c "${SRCDIR}"/uck_subsys.c \
+   "${SRCDIR}"/uck_subsys.h "${SRCDIR}"/uck.h "${SRCDIR}"/uck_internal.h \
    "${SRCDIR}"/Kbuild "${SRCDIR}"/Makefile \
    "${DKMS_DIR}/usr/src/ucksmp-${VERSION}/"
+cp -r "${SRCDIR}/arch" "${DKMS_DIR}/usr/src/ucksmp-${VERSION}/"
 
 cp "${SRCDIR}/debian/dkms.conf" "${DKMS_DIR}/usr/src/ucksmp-${VERSION}/dkms.conf"
 sed -i "s/PACKAGE_VERSION=\".*\"/PACKAGE_VERSION=\"${VERSION}\"/" \
@@ -93,7 +95,7 @@ mkdir -p "${TOOLS_DIR}/usr/sbin"
 
 # Build userspace tools
 make -C "${SRCDIR}" tools
-for tool in uckd uckctl uck_smp uck_run uck_test uck_restore; do
+for tool in uckd uckctl uck_smp uck_run uck_test uck_restore uck_execd uck_netd; do
     install -m 755 "${SRCDIR}/${tool}" "${TOOLS_DIR}/usr/sbin/${tool}"
 done
 
@@ -115,6 +117,8 @@ Description: UCK SMP Hypervisor - userspace tools
   - uck_run: parallel runner for distributed command execution
   - uck_test: shared memory test tool
   - uck_restore: process restore stub for migrated processes
+  - uck_execd: privilege-separated execution daemon
+  - uck_netd: authenticated networking proxy daemon
 EOF
 
 dpkg-deb --build --root-owner-group "${TOOLS_DIR}"

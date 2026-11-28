@@ -20,8 +20,19 @@
 #include <linux/delay.h>
 #include <net/sock.h>
 #include <linux/sockptr.h>
+#include <linux/list.h>
+#include <linux/sched/task.h>
 
 #include "uck_internal.h"
+
+struct uck_client_conn {
+	struct list_head list;
+	struct socket *sock;
+	struct task_struct *task;
+};
+
+static DEFINE_MUTEX(uck_clients_lock);
+static LIST_HEAD(uck_clients_list);
 
 /* ---- Helpers (non-static for use by other modules) ---- */
 
@@ -86,6 +97,11 @@ static void uck_handle_page_request(struct socket *client,
 	struct uck_region *region;
 	struct uck_page_entry *entry;
 	struct uck_msg_hdr resp;
+	struct page *page = NULL;
+	struct address_space *mapping = NULL;
+	pgoff_t mmap_pgoff = 0;
+	pgoff_t idx = hdr->page_offset >> PAGE_SHIFT;
+	bool downgrade = false;
 	void *kaddr;
 	char *zero_page;
 
@@ -102,6 +118,7 @@ static void uck_handle_page_request(struct socket *client,
 	resp.src_node = uck_state.local_node.node_id;
 	resp.region_id = hdr->region_id;
 	resp.page_offset = hdr->page_offset;
+	resp.epoch = uck_state.cluster_epoch;
 
 	if (!region) {
 		resp.flags = 1; /* error flag */
@@ -112,20 +129,39 @@ static void uck_handle_page_request(struct socket *client,
 	}
 
 	mutex_lock(&region->lock);
-	entry = uck_page_lookup(region, hdr->page_offset >> PAGE_SHIFT);
+	entry = uck_page_lookup(region, idx);
+	if (entry && entry->page) {
+		page = entry->page;
+		get_page(page);
+		if (uck_page_get_state(entry) == UCK_PAGE_EXCLUSIVE) {
+			atomic_long_dec(&uck_state.pages_exclusive);
+			atomic_set(&entry->state, UCK_PAGE_SHARED);
+			atomic_long_inc(&uck_state.pages_shared);
+			entry->write_mapped = false;
+			mapping = region->mapping;
+			mmap_pgoff = region->mmap_pgoff;
+			downgrade = true;
+		}
+	}
 	mutex_unlock(&region->lock);
+
+	if (downgrade && mapping)
+		unmap_mapping_range(mapping,
+				    ((loff_t)(mmap_pgoff + idx)) << PAGE_SHIFT,
+				    PAGE_SIZE, 1);
 
 	resp.payload_len = PAGE_SIZE;
 
-	pr_info_ratelimited("uck: serving page req region=%llu offset=%llu entry=%p\n",
-			    hdr->region_id, hdr->page_offset, entry);
+	pr_info_ratelimited("uck: serving page req region=%llu offset=%llu page=%p\n",
+			    hdr->region_id, hdr->page_offset, page);
 
-	if (entry && entry->page) {
+	if (page) {
 		/* Send the page data */
 		uck_sock_send(client, &resp, sizeof(resp));
-		kaddr = kmap(entry->page);
+		kaddr = kmap(page);
 		uck_sock_send(client, kaddr, PAGE_SIZE);
-		kunmap(entry->page);
+		kunmap(page);
+		put_page(page);
 	} else {
 		/* Page not materialized yet, send zeros */
 		uck_sock_send(client, &resp, sizeof(resp));
@@ -143,23 +179,60 @@ static void uck_handle_invalidate(struct socket *client,
 	struct uck_region *region;
 	struct uck_page_entry *entry;
 	struct uck_msg_hdr ack;
+	struct page *old_page = NULL;
+	struct address_space *mapping = NULL;
+	pgoff_t mmap_pgoff = 0;
+	pgoff_t idx = hdr->page_offset >> PAGE_SHIFT;
 
 	mutex_lock(&uck_state.lock);
 	region = uck_find_region(hdr->region_id);
 	mutex_unlock(&uck_state.lock);
 
 	if (region) {
-		pgoff_t idx = hdr->page_offset >> PAGE_SHIFT;
 		mutex_lock(&region->lock);
+		mapping = region->mapping;
+		mmap_pgoff = region->mmap_pgoff;
 		entry = uck_page_lookup(region, idx);
+		if (!entry)
+			entry = uck_page_alloc_entry(region, idx);
 		if (entry) {
-			if (entry->page) {
-				__free_page(entry->page);
+			enum uck_page_state st = uck_page_get_state(entry);
+
+			if (st != UCK_PAGE_IN_TRANSIT) {
+				if (st == UCK_PAGE_SHARED)
+					atomic_long_dec(&uck_state.pages_shared);
+				else if (st == UCK_PAGE_EXCLUSIVE ||
+					 st == UCK_PAGE_MODIFIED)
+					atomic_long_dec(
+						&uck_state.pages_exclusive);
+
+				old_page = entry->page;
 				entry->page = NULL;
+				entry->write_mapped = false;
+				atomic_set(&entry->state, UCK_PAGE_INVALID);
+				if (old_page) {
+					atomic_long_dec(&uck_state.total_pages);
+					uck_memctl_account_free(1);
+				}
 			}
-			atomic_set(&entry->state, UCK_PAGE_INVALID);
+			if (hdr->src_node != 0)
+				entry->owner_node = hdr->src_node;
+			wake_up_all(&entry->waitq);
 		}
 		mutex_unlock(&region->lock);
+
+		if (mapping)
+			unmap_mapping_range(
+				mapping,
+				((loff_t)(mmap_pgoff + idx)) << PAGE_SHIFT,
+				PAGE_SIZE, 1);
+
+		if (old_page) {
+			void *kaddr = kmap(old_page);
+			memzero_explicit(kaddr, PAGE_SIZE);
+			kunmap(old_page);
+			put_page(old_page);
+		}
 	}
 
 	memset(&ack, 0, sizeof(ack));
@@ -167,18 +240,32 @@ static void uck_handle_invalidate(struct socket *client,
 	ack.src_node = uck_state.local_node.node_id;
 	ack.region_id = hdr->region_id;
 	ack.page_offset = hdr->page_offset;
+	ack.epoch = uck_state.cluster_epoch;
 	uck_sock_send(client, &ack, sizeof(ack));
+}
+
+static void uck_drain_payload(struct socket *client, u32 len)
+{
+	char buf[256];
+
+	while (len > 0) {
+		u32 chunk = min_t(u32, len, sizeof(buf));
+		if (uck_sock_recv(client, buf, chunk) <= 0)
+			break;
+		len -= chunk;
+	}
 }
 
 /* ---- Client connection handler ---- */
 
 static int uck_handle_client(void *data)
 {
-	struct socket *client = data;
+	struct uck_client_conn *conn = data;
+	struct socket *client = conn->sock;
 	struct uck_msg_hdr hdr;
 	int ret;
 
-	while (!kthread_should_stop()) {
+	while (!kthread_should_stop() && uck_state.net_running) {
 		ret = uck_sock_recv(client, &hdr, sizeof(hdr));
 		if (ret <= 0)
 			break;
@@ -188,15 +275,24 @@ static int uck_handle_client(void *data)
 			pr_warn_ratelimited("uck: rate limit exceeded for node %u\n",
 					    hdr.src_node);
 			atomic_long_inc(&uck_state.err_ratelimit);
-			return 0;
+			break;
 		}
 
-		/* Validate cluster epoch to reject stale messages */
-		if (hdr.epoch != 0 && hdr.epoch < uck_state.cluster_epoch) {
+		/* Validate cluster epoch to reject stale messages
+		 * (ANNOUNCE / ANNOUNCE_ACK / EPOCH_UPDATE handle epochs directly) */
+		if (hdr.type != UCK_MSG_NODE_ANNOUNCE &&
+		    hdr.type != UCK_MSG_NODE_ANNOUNCE_ACK &&
+		    hdr.type != UCK_MSG_EPOCH_UPDATE &&
+		    hdr.epoch != 0 && !uck_epoch_validate(hdr.epoch)) {
 			pr_warn_ratelimited("uck: stale epoch %u from node %u "
 					    "(current %u)\n",
 					    hdr.epoch, hdr.src_node,
 					    uck_state.cluster_epoch);
+			atomic_long_inc(&uck_state.err_auth);
+			if (hdr.payload_len > PAGE_SIZE * 2)
+				break;
+			if (hdr.payload_len > 0)
+				uck_drain_payload(client, hdr.payload_len);
 			continue;
 		}
 
@@ -231,14 +327,31 @@ static int uck_handle_client(void *data)
 		case UCK_MSG_NODE_ANNOUNCE:
 			uck_handle_node_announce(client, &hdr);
 			break;
+		case UCK_MSG_NODE_ANNOUNCE_ACK:
+			uck_handle_node_announce_ack(client, &hdr);
+			break;
 		case UCK_MSG_NODE_LEAVE:
 			uck_handle_node_leave(client, &hdr);
+			break;
+		case UCK_MSG_EPOCH_UPDATE:
+			if (hdr.epoch > uck_state.cluster_epoch) {
+				uck_state.cluster_epoch = hdr.epoch;
+				uck_audit_log("epoch",
+					      "updated epoch to %u from node %u",
+					      hdr.epoch, hdr.src_node);
+			}
+			if (hdr.payload_len > 0 &&
+			    hdr.payload_len <= PAGE_SIZE * 2)
+				uck_drain_payload(client, hdr.payload_len);
 			break;
 		case UCK_MSG_FUTEX_WAIT:
 			uck_handle_futex_wait(client, &hdr);
 			break;
 		case UCK_MSG_FUTEX_WAKE:
 			uck_handle_futex_wake(client, &hdr);
+			break;
+		case UCK_MSG_FUTEX_WAKE_ACK:
+			uck_handle_futex_wake_ack(client, &hdr);
 			break;
 		case UCK_MSG_FUTEX_WAKE_NACK:
 			/* Remote node could not complete wake — waiter orphaned */
@@ -250,12 +363,23 @@ static int uck_handle_client(void *data)
 			uck_handle_cgroup_stats(client, &hdr);
 			break;
 		default:
-			pr_warn("uck: unknown message type %u\n", hdr.type);
-			break;
+			pr_warn_ratelimited("uck: unknown/unauthenticated message type %u from node %u\n",
+					    hdr.type, hdr.src_node);
+			atomic_long_inc(&uck_state.err_auth);
+			uck_audit_log("auth",
+				      "rejected unknown msg type %u from node %u",
+				      hdr.type, hdr.src_node);
+			goto out_close;
 		}
 	}
 
+out_close:
+	mutex_lock(&uck_clients_lock);
+	list_del(&conn->list);
+	mutex_unlock(&uck_clients_lock);
+
 	sock_release(client);
+	kfree(conn);
 	return 0;
 }
 
@@ -269,6 +393,9 @@ static int uck_listener_thread(void *data)
 	pr_info("uck: listener started\n");
 
 	while (!kthread_should_stop() && uck_state.net_running) {
+		struct uck_client_conn *conn;
+		struct task_struct *t;
+
 		ret = kernel_accept(uck_state.listen_sock, &client, 0);
 		if (ret < 0) {
 			if (ret != -EAGAIN && uck_state.net_running)
@@ -276,8 +403,27 @@ static int uck_listener_thread(void *data)
 			break;
 		}
 
-		/* Spawn a handler thread per connection */
-		kthread_run(uck_handle_client, client, "uck_client");
+		conn = kzalloc(sizeof(*conn), GFP_KERNEL);
+		if (!conn) {
+			sock_release(client);
+			continue;
+		}
+		conn->sock = client;
+
+		mutex_lock(&uck_clients_lock);
+		list_add_tail(&conn->list, &uck_clients_list);
+		mutex_unlock(&uck_clients_lock);
+
+		t = kthread_run(uck_handle_client, conn, "uck_client");
+		if (IS_ERR(t)) {
+			mutex_lock(&uck_clients_lock);
+			list_del(&conn->list);
+			mutex_unlock(&uck_clients_lock);
+			sock_release(client);
+			kfree(conn);
+			continue;
+		}
+		conn->task = t;
 	}
 
 	pr_info("uck: listener stopped\n");
@@ -343,6 +489,8 @@ int uck_net_start_listener(u16 port)
 
 void uck_net_stop(void)
 {
+	int wait_ms = 0;
+
 	uck_state.net_running = false;
 
 	if (uck_state.listen_sock) {
@@ -356,15 +504,39 @@ void uck_net_stop(void)
 		uck_state.listen_thread = NULL;
 	}
 
+	/* Shut down active client sockets so their kthreads exit cleanly */
+	mutex_lock(&uck_clients_lock);
+	{
+		struct uck_client_conn *conn;
+		list_for_each_entry(conn, &uck_clients_list, list) {
+			if (conn->sock)
+				kernel_sock_shutdown(conn->sock, SHUT_RDWR);
+		}
+	}
+	mutex_unlock(&uck_clients_lock);
+
+	while (wait_ms < 3000) {
+		bool empty;
+		mutex_lock(&uck_clients_lock);
+		empty = list_empty(&uck_clients_list);
+		mutex_unlock(&uck_clients_lock);
+		if (empty)
+			break;
+		msleep(20);
+		wait_ms += 20;
+	}
+
 	/* Close all remote node connections */
 	{
 		int i;
 		for (i = 0; i < uck_state.num_nodes; i++) {
+			mutex_lock(&uck_state.nodes[i].sock_lock);
 			if (uck_state.nodes[i].sock) {
 				sock_release(uck_state.nodes[i].sock);
 				uck_state.nodes[i].sock = NULL;
 				uck_state.nodes[i].connected = false;
 			}
+			mutex_unlock(&uck_state.nodes[i].sock_lock);
 		}
 	}
 }
@@ -404,64 +576,91 @@ int uck_net_connect_node(struct uck_remote_node *node)
 
 /* ---- Outbound: fetch a page from a remote node ---- */
 
+static void uck_net_reset_conn(struct uck_remote_node *node)
+{
+	node->connected = false;
+	if (node->sock) {
+		sock_release(node->sock);
+		node->sock = NULL;
+	}
+}
+
 int uck_net_fetch_page(struct uck_region *region, pgoff_t page_index,
 		       void *dst)
 {
 	struct uck_remote_node *owner = NULL;
+	struct uck_page_entry *entry;
 	struct uck_msg_hdr req, resp;
+	u32 owner_node;
 	int i, ret;
+
+	/* Determine dynamic page owner */
+	mutex_lock(&region->lock);
+	entry = uck_page_lookup(region, page_index);
+	owner_node = (entry && entry->owner_node) ?
+		     entry->owner_node : region->info.owner_node;
+	mutex_unlock(&region->lock);
+
+	if (owner_node == uck_state.local_node.node_id)
+		return 0; /* Local owner — page is zero-filled */
 
 	/* Find the owning node */
 	for (i = 0; i < uck_state.num_nodes; i++) {
-		if (uck_state.nodes[i].info.node_id ==
-		    region->info.owner_node) {
+		if (uck_state.nodes[i].info.node_id == owner_node) {
 			owner = &uck_state.nodes[i];
 			break;
 		}
 	}
 
 	if (!owner) {
-		/* We might be the owner */
-		if (region->info.owner_node ==
-		    uck_state.local_node.node_id)
-			return -ENOENT; /* Local page, just zero fill */
-		pr_err("uck: owner node %u not found\n",
-		       region->info.owner_node);
+		pr_err("uck: owner node %u not found\n", owner_node);
 		return -ENOENT;
 	}
 
-	/* Connect if needed */
-	if (!owner->connected) {
-		ret = uck_net_connect_node(owner);
-		if (ret < 0) {
-			pr_err("uck: connect to node %u failed: %d\n",
-			       owner->info.node_id, ret);
-			return ret;
-		}
+	if (!owner->alive && owner->missed_heartbeats >= 3) {
+		pr_err("uck: fetch page %lu from dead owner node %u failed\n",
+		       page_index, owner_node);
+		return -EHOSTDOWN;
 	}
 
-	/* Send page request */
+	mutex_lock(&owner->sock_lock);
+
+	/* Prepare page request */
 	memset(&req, 0, sizeof(req));
 	req.type = UCK_MSG_PAGE_REQ;
 	req.src_node = uck_state.local_node.node_id;
 	req.region_id = region->info.region_id;
 	req.page_offset = (u64)page_index << PAGE_SHIFT;
+	req.epoch = uck_state.cluster_epoch;
 
 	pr_info_ratelimited("uck: sending page req region=%llu offset=%llu to node %u\n",
 			    req.region_id, req.page_offset, owner->info.node_id);
 
-	ret = uck_sock_send(owner->sock, &req, sizeof(req));
-	if (ret < 0) {
-		pr_err("uck: send page req failed: %d\n", ret);
-		return ret;
-	}
-
-	/* Receive response header + page data with retry logic */
+	/* Connect + send + receive response with 3-attempt retry & backoff */
 	{
-		int retries = 3;
+		int attempt;
 		int backoff_ms = 100;
+		int last_err = -EIO;
 
-		while (retries-- > 0) {
+		for (attempt = 1; attempt <= 3; attempt++) {
+			int conn_ret;
+
+			if (!owner->connected || !owner->sock) {
+				uck_net_reset_conn(owner);
+				conn_ret = uck_net_connect_node(owner);
+				if (conn_ret < 0) {
+					last_err = conn_ret;
+					pr_warn("uck: connect to node %u failed: %d (attempt %d/3)\n",
+						owner->info.node_id, conn_ret,
+						attempt);
+					if (attempt < 3) {
+						msleep(backoff_ms);
+						backoff_ms *= 2;
+					}
+					continue;
+				}
+			}
+
 			/* Set receive timeout */
 			{
 				struct __kernel_old_timeval tv;
@@ -473,24 +672,50 @@ int uck_net_fetch_page(struct uck_region *region, pgoff_t page_index,
 						sizeof(tv));
 			}
 
-			ret = uck_sock_recv(owner->sock, &resp, sizeof(resp));
-			if (ret >= 0)
-				break;
-			if (ret == -EAGAIN || ret == -ETIMEDOUT) {
-				pr_warn("uck: page fetch timeout, retry %d "
-					"(backoff %dms)\n",
-					3 - retries, backoff_ms);
-				msleep(backoff_ms);
-				backoff_ms *= 2;
+			ret = uck_sock_send(owner->sock, &req, sizeof(req));
+			if (ret < 0) {
+				last_err = ret;
+				pr_warn("uck: send page req failed: %d (attempt %d/3)\n",
+					ret, attempt);
+				uck_net_reset_conn(owner);
+				if (attempt < 3) {
+					msleep(backoff_ms);
+					backoff_ms *= 2;
+				}
 				continue;
 			}
-			/* Other errors: don't retry */
+
+			ret = uck_sock_recv(owner->sock, &resp, sizeof(resp));
+			if (ret >= 0) {
+				last_err = 0;
+				break;
+			}
+
+			last_err = ret;
+			if (ret == -EAGAIN || ret == -ETIMEDOUT ||
+			    ret == -ECONNRESET || ret == -EPIPE ||
+			    ret == -EIO || ret == -ECONNREFUSED) {
+				pr_warn("uck: page fetch error %d, retry %d "
+					"(backoff %dms)\n",
+					ret, attempt, backoff_ms);
+				uck_net_reset_conn(owner);
+				if (attempt < 3) {
+					msleep(backoff_ms);
+					backoff_ms *= 2;
+				}
+				continue;
+			}
+
+			/* Non-transient error: reset socket and don't retry */
+			uck_net_reset_conn(owner);
 			break;
 		}
+		ret = last_err;
 	}
 	if (ret < 0) {
-		pr_err("uck: recv page resp hdr failed: %d\n", ret);
-		return ret;
+		pr_err("uck: fetch page %lu from owner %u failed after retries: %d\n",
+		       page_index, owner_node, ret);
+		goto out_unlock;
 	}
 
 	pr_info_ratelimited("uck: got page resp type=%u flags=%u payload=%u\n",
@@ -498,24 +723,43 @@ int uck_net_fetch_page(struct uck_region *region, pgoff_t page_index,
 
 	if (resp.flags != 0) {
 		pr_warn("uck: remote error fetching page\n");
-		return -EIO;
+		ret = -EIO;
+		goto out_unlock;
 	}
 
 	/* Receive page data */
-	if (resp.payload_len != PAGE_SIZE)
-		return -EPROTO;
+	if (resp.payload_len != PAGE_SIZE) {
+		uck_net_reset_conn(owner);
+		ret = -EPROTO;
+		goto out_unlock;
+	}
 
 	ret = uck_sock_recv(owner->sock, dst, PAGE_SIZE);
-	if (ret < 0)
-		return ret;
+	if (ret < 0) {
+		uck_net_reset_conn(owner);
+		goto out_unlock;
+	}
 
-	return 0;
+	ret = 0;
+
+out_unlock:
+	mutex_unlock(&owner->sock_lock);
+	return ret;
 }
 
 /* ---- Node management ---- */
 
 int uck_add_remote_node(struct uck_node_info *info)
 {
+	int i;
+
+	for (i = 0; i < uck_state.num_nodes; i++) {
+		if (uck_state.nodes[i].info.node_id == info->node_id) {
+			uck_state.nodes[i].info = *info;
+			return 0;
+		}
+	}
+
 	if (uck_state.num_nodes >= UCK_MAX_NODES)
 		return -ENOMEM;
 
@@ -524,9 +768,15 @@ int uck_add_remote_node(struct uck_node_info *info)
 	mutex_init(&uck_state.nodes[uck_state.num_nodes].sock_lock);
 	uck_state.nodes[uck_state.num_nodes].connected = false;
 	uck_state.nodes[uck_state.num_nodes].alive = false;
+	uck_state.nodes[uck_state.num_nodes].suspect = false;
+	uck_state.nodes[uck_state.num_nodes].missed_heartbeats = 0;
+	uck_state.nodes[uck_state.num_nodes].cpu_features = 0;
+	uck_state.nodes[uck_state.num_nodes].cpu_features_known = false;
 	uck_state.nodes[uck_state.num_nodes].last_heartbeat = 0;
 	memset(&uck_state.nodes[uck_state.num_nodes].stats, 0,
 	       sizeof(struct uck_node_stats));
+	memset(&uck_state.nodes[uck_state.num_nodes].cgroup_stats, 0,
+	       sizeof(struct uck_cgroup_stats));
 	uck_state.num_nodes++;
 	return 0;
 }
@@ -540,14 +790,19 @@ int uck_net_send_to_node(u32 node_id, void *buf, int len)
 		if (node->info.node_id != node_id)
 			continue;
 
-		if (!node->connected) {
+		mutex_lock(&node->sock_lock);
+		if (!node->connected || !node->sock) {
+			uck_net_reset_conn(node);
 			ret = uck_net_connect_node(node);
-			if (ret < 0)
+			if (ret < 0) {
+				mutex_unlock(&node->sock_lock);
 				return ret;
+			}
 		}
 
-		mutex_lock(&node->sock_lock);
 		ret = uck_sock_send(node->sock, buf, len);
+		if (ret < 0)
+			uck_net_reset_conn(node);
 		mutex_unlock(&node->sock_lock);
 		return ret;
 	}
@@ -565,16 +820,72 @@ int uck_net_send_msg_to_node(u32 node_id, struct uck_msg_hdr *hdr,
 		if (node->info.node_id != node_id)
 			continue;
 
-		if (!node->connected) {
+		mutex_lock(&node->sock_lock);
+		if (!node->connected || !node->sock) {
+			uck_net_reset_conn(node);
 			ret = uck_net_connect_node(node);
-			if (ret < 0)
+			if (ret < 0) {
+				mutex_unlock(&node->sock_lock);
 				return ret;
+			}
 		}
 
-		mutex_lock(&node->sock_lock);
 		ret = uck_net_send_msg(node->sock, hdr, payload, payload_len);
+		if (ret < 0)
+			uck_net_reset_conn(node);
 		mutex_unlock(&node->sock_lock);
 		return ret;
+	}
+	return -ENOENT;
+}
+
+/*
+ * Synchronously send an invalidation message to a peer and wait for
+ * UCK_MSG_INVALIDATE_ACK under sock_lock so ACK frames never leak into
+ * subsequent page fetch reads on the shared outbound socket.
+ */
+int uck_net_invalidate_on_node(u32 node_id, struct uck_msg_hdr *inv)
+{
+	struct uck_msg_hdr ack;
+	int i, ret;
+
+	for (i = 0; i < uck_state.num_nodes; i++) {
+		struct uck_remote_node *node = &uck_state.nodes[i];
+		struct __kernel_old_timeval tv;
+
+		if (node->info.node_id != node_id)
+			continue;
+
+		mutex_lock(&node->sock_lock);
+		if (!node->connected || !node->sock) {
+			uck_net_reset_conn(node);
+			ret = uck_net_connect_node(node);
+			if (ret < 0) {
+				mutex_unlock(&node->sock_lock);
+				return ret;
+			}
+		}
+
+		tv.tv_sec = 2;
+		tv.tv_usec = 0;
+		sock_setsockopt(node->sock, SOL_SOCKET, SO_RCVTIMEO_OLD,
+				KERNEL_SOCKPTR((char *)&tv), sizeof(tv));
+
+		ret = uck_sock_send(node->sock, inv, sizeof(*inv));
+		if (ret < 0) {
+			uck_net_reset_conn(node);
+			mutex_unlock(&node->sock_lock);
+			return ret;
+		}
+
+		ret = uck_sock_recv(node->sock, &ack, sizeof(ack));
+		if (ret < 0 || ack.type != UCK_MSG_INVALIDATE_ACK) {
+			uck_net_reset_conn(node);
+			mutex_unlock(&node->sock_lock);
+			return (ret < 0) ? ret : -EPROTO;
+		}
+		mutex_unlock(&node->sock_lock);
+		return 0;
 	}
 	return -ENOENT;
 }

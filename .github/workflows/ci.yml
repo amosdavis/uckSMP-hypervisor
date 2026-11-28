@@ -8,6 +8,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-tools:
     name: Build userspace tools
@@ -35,6 +38,26 @@ jobs:
             uck_run
             uck_test
             uck_restore
+            uck_execd
+            uck_netd
+
+  test-bdd:
+    name: Build and vet BDD test suite
+    runs-on: ubuntu-latest
+    container: golang:1.21
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and vet tests
+        run: |
+          cd tests
+          go build ./...
+          go vet ./...
+
+      - name: Compile-check step definitions
+        run: |
+          cd tests
+          go test -run '^$' -count=1 ./...
 
   build-module:
     name: Build kernel module (linux-${{ matrix.kernel }})
@@ -79,3 +102,122 @@ jobs:
         with:
           name: ucksmp-module-linux-${{ matrix.kernel }}
           path: uck.ko
+
+  run-bdd-live:
+    name: Run Cucumber BDD tests against live kernel module
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.21'
+
+      - name: Install kernel headers and runtime tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential kmod "linux-headers-$(uname -r)" \
+            util-linux iproute2 procps
+
+      - name: Build kernel module and userspace tools
+        run: make
+
+      - name: Install userspace tools and load uck.ko
+        run: |
+          sudo install -d -m 0700 /run/uck
+          for tool in uckd uckctl uck_smp uck_run uck_test uck_restore uck_execd uck_netd; do
+            sudo install -m 0755 "${tool}" "/usr/sbin/${tool}"
+          done
+          sudo insmod uck.ko
+          sudo /usr/sbin/uck_execd >/tmp/uck_execd.log 2>&1 &
+          sudo /usr/sbin/uck_netd --listen 9998 --backend 127.0.0.1:9999 --daemon
+          sleep 1
+
+      - name: Run Godog BDD suite
+        run: |
+          GO_BIN="$(which go)"
+          KO_PATH="$(pwd)/uck.ko"
+          cd tests
+          sudo -E env "PATH=$PATH" "UCK_KO_PATH=${KO_PATH}" "${GO_BIN}" test -v -count=1 ./...
+
+      - name: Collect diagnostics and unload module
+        if: always()
+        run: |
+          echo "=== /proc/uck ==="
+          for f in /proc/uck/*; do
+            echo "--- $f ---"
+            sudo cat "$f" || true
+          done
+          echo "=== dmesg (uck) ==="
+          sudo dmesg | grep -i uck | tail -n 120 || true
+          sudo pkill -x uck_execd || true
+          sudo pkill -x uck_netd || true
+          sudo rmmod uck || true
+
+  build-packages:
+    name: Build Debian packages
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    steps:
+      - name: Install packaging dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential fakeroot dpkg-dev git ca-certificates
+
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.1.0-$(echo ${GITHUB_SHA} | cut -c1-7)"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and verify .deb packages
+        run: |
+          chmod +x scripts/build-deb.sh
+          scripts/build-deb.sh "${{ steps.version.outputs.version }}"
+          dpkg-deb -c build-deb/ucksmp-dkms_*.deb
+          dpkg-deb -c build-deb/ucksmp-tools_*.deb
+
+      - name: Upload deb packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: ucksmp-debs
+          path: build-deb/*.deb
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-tools, test-bdd, build-module, run-bdd-live, build-packages]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Collect release files
+        run: |
+          mkdir -p release-files
+          cp release-artifacts/ucksmp-debs/*.deb release-files/
+          tar -czf release-files/ucksmp-tools-amd64.tar.gz -C release-artifacts/ucksmp-tools-amd64 .
+          for d in release-artifacts/ucksmp-module-linux-*; do
+            kname=$(basename "$d")
+            cp "$d/uck.ko" "release-files/${kname}.ko"
+          done
+          ls -lh release-files
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-files/*
