@@ -212,44 +212,48 @@ func (sc *memoryContext) furtherAllocsRejected() error {
 	return nil
 }
 
-func (sc *memoryContext) setupRemoteRegionForPrefetch(regionID uint64, pages int) ([]byte, error) {
+func (sc *memoryContext) setupRemoteRegionForPrefetch(regionID uint64, pages int) error {
 	var fetches atomic.Int32
 	ln, port, err := startMockPageOwner(0x12345678, 0, &fetches)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	sc.mockListener = ln
 
 	dev, err := helpers.OpenUCK()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	sc.device = dev
 	if err := dev.ForceNodeState(2, "127.0.0.1", port, helpers.UCK_NODE_FLAG_ALIVE); err != nil {
-		return nil, err
+		return err
 	}
 	sc.addedNodes = append(sc.addedNodes, 2)
 
 	size := uint64(pages) * 4096
 	_ = dev.JoinRegion(regionID, size, 2)
-	mem, err := dev.MmapRegion(regionID, size)
-	if err != nil {
-		return nil, err
+	return nil
+}
+
+func (sc *memoryContext) runRemotePrefetchPattern(mode string, regionID uint64, pages int) error {
+	if err := sc.setupRemoteRegionForPrefetch(regionID, pages); err != nil {
+		return err
 	}
-	sc.cowMem = mem
-	return mem, nil
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperSubproc$")
+	cmd.Env = append(os.Environ(),
+		"UCK_SUBPROC_MODE="+mode,
+		fmt.Sprintf("UCK_SUBPROC_REGION=%d", regionID),
+		fmt.Sprintf("UCK_SUBPROC_SIZE=%d", uint64(pages)*4096),
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s subprocess failed: %v (%s)", mode, err, string(out))
+	}
+	return nil
 }
 
 func (sc *memoryContext) sequentialAccessPattern() error {
-	mem, err := sc.setupRemoteRegionForPrefetch(304, 128)
-	if err != nil {
-		return err
-	}
-	// Read pages sequentially across batch boundaries to trigger sequential_count > 4
-	for p := 0; p < 90; p++ {
-		_ = mem[p*4096]
-	}
-	return nil
+	return sc.runRemotePrefetchPattern("seq_read", 304, 128)
 }
 
 func (sc *memoryContext) prefetchWindowIncrease() error {
@@ -269,16 +273,7 @@ func (sc *memoryContext) prefetchWindowIncrease() error {
 }
 
 func (sc *memoryContext) randomAccessPattern() error {
-	mem, err := sc.setupRemoteRegionForPrefetch(305, 128)
-	if err != nil {
-		return err
-	}
-	// Non-sequential jumps force prefetch_window to halve down to 0
-	jumps := []int{90, 5, 110, 2, 75, 19, 102, 1, 60, 12}
-	for _, p := range jumps {
-		_ = mem[p*4096]
-	}
-	return nil
+	return sc.runRemotePrefetchPattern("rand_read", 305, 128)
 }
 
 func (sc *memoryContext) prefetchDisabled() error {

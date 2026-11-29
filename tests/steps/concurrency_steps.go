@@ -6,7 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"runtime"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -129,7 +130,6 @@ func startMockPageOwner(pattern uint32, delay time.Duration, page0Fetches *atomi
 }
 
 func (sc *concurrencyContext) concurrentPageFault() error {
-	runtime.GOMAXPROCS(64)
 	sc.fetchCount.Store(0)
 	ln, port, err := startMockPageOwner(0xCAFEBABE, 60*time.Millisecond, &sc.fetchCount)
 	if err != nil {
@@ -149,26 +149,34 @@ func (sc *concurrencyContext) concurrentPageFault() error {
 	sc.addedNodes = append(sc.addedNodes, 2)
 
 	_ = dev.JoinRegion(201, 4096*4, 2)
-	mem, err := dev.MmapRegion(201, 4096*4)
-	if err != nil {
-		return err
-	}
-	defer helpers.MunmapRegion(mem)
 
-	const workers = 8
-	sc.threadResults = make([]uint32, workers)
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			<-start
-			sc.threadResults[idx] = binary.LittleEndian.Uint32(mem[0:4])
-		}(i)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperSubproc$")
+	cmd.Env = append(os.Environ(),
+		"UCK_SUBPROC_MODE=concurrent_read",
+		"UCK_SUBPROC_REGION=201",
+		fmt.Sprintf("UCK_SUBPROC_SIZE=%d", 4096*4),
+	)
+	outBytes, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("concurrent_read subprocess failed: %v (%s)", err, string(outBytes))
 	}
-	close(start)
-	wg.Wait()
+
+	sc.threadResults = nil
+	for _, line := range strings.Split(string(outBytes), "\n") {
+		if strings.HasPrefix(line, "RESULTS:") {
+			raw := strings.TrimPrefix(strings.TrimSpace(line), "RESULTS:")
+			for _, part := range strings.Split(raw, ",") {
+				var v uint32
+				if _, serr := fmt.Sscanf(strings.TrimSpace(part), "0x%x", &v); serr == nil {
+					sc.threadResults = append(sc.threadResults, v)
+				}
+			}
+			break
+		}
+	}
+	if len(sc.threadResults) != 8 {
+		return fmt.Errorf("expected 8 results from concurrent_read subprocess, got %d (%s)", len(sc.threadResults), string(outBytes))
+	}
 	return nil
 }
 

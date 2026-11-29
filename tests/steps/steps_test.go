@@ -1,11 +1,14 @@
 package steps
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,6 +75,50 @@ func TestHelperSubproc(t *testing.T) {
 		pages := int(size / 4096)
 		for i := 0; i < pages; i++ {
 			mem[i*4096] = byte(i + 1)
+		}
+		os.Exit(0)
+	case "concurrent_read":
+		const workers = 8
+		runtime.GOMAXPROCS(workers + 4)
+		results := make([]uint32, workers)
+		var ready atomic.Int32
+		var goFlag atomic.Int32
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				runtime.LockOSThread()
+				defer runtime.UnlockOSThread()
+				ready.Add(1)
+				for goFlag.Load() == 0 {
+					runtime.Gosched()
+				}
+				results[idx] = binary.LittleEndian.Uint32(mem[0:4])
+			}(i)
+		}
+		for ready.Load() < workers {
+			runtime.Gosched()
+		}
+		goFlag.Store(1)
+		wg.Wait()
+		parts := make([]string, workers)
+		for i, v := range results {
+			parts[i] = fmt.Sprintf("0x%08X", v)
+		}
+		fmt.Printf("RESULTS:%s\n", strings.Join(parts, ","))
+		os.Exit(0)
+	case "seq_read":
+		for p := 0; p < 90 && (p+1)*4096 <= len(mem); p++ {
+			_ = mem[p*4096]
+		}
+		os.Exit(0)
+	case "rand_read":
+		jumps := []int{90, 5, 110, 2, 75, 19, 102, 1, 60, 12}
+		for _, p := range jumps {
+			if (p+1)*4096 <= len(mem) {
+				_ = mem[p*4096]
+			}
 		}
 		os.Exit(0)
 	}
