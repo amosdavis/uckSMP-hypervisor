@@ -4,6 +4,7 @@ package helpers
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -254,9 +255,9 @@ func TCPSendRecv(host string, port int, data []byte, respLen int) ([]byte, error
 	}
 	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	resp := make([]byte, respLen)
-	n, err := conn.Read(resp)
+	_, err = io.ReadFull(conn, resp)
 	if err != nil {
 		return nil, err
 	}
-	return resp[:n], nil
+	return resp, nil
 }

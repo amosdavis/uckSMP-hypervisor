@@ -276,7 +276,7 @@ static vm_fault_t uck_fault(struct vm_fault *vmf)
 		atomic_long_inc(&uck_state.err_page_fault);
 		wake_up_all(&entry->waitq);
 		mutex_unlock(&region->lock);
-		return VM_FAULT_OOM;
+		return VM_FAULT_SIGBUS;
 	}
 
 	/* Allocate a NUMA-local page */
