@@ -185,8 +185,11 @@ func (sc *securityContext) theHeartbeatShouldBeSilentlyDropped() error {
 			after, ok := helpers.ParseProcCounter(errsOut, "auth")
 			if ok && after > sc.authBefore {
 				nodesOut, _ := helpers.ReadProcFile("nodes")
-				if strings.Contains(nodesOut, "99     ") {
-					return fmt.Errorf("forged node 99 was accepted into /proc/uck/nodes")
+				for _, line := range strings.Split(nodesOut, "\n") {
+					fields := strings.Fields(line)
+					if len(fields) > 0 && fields[0] == "99" {
+						return fmt.Errorf("forged node 99 was accepted into /proc/uck/nodes:\n%s", nodesOut)
+					}
 				}
 				return nil
 			}
@@ -281,11 +284,15 @@ func (sc *securityContext) anotherUserAttemptsToAccess(user string) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	defer tmp.Close()
 	if _, err := tmp.Write(content); err != nil {
+		tmp.Close()
 		return err
 	}
 	if err := tmp.Chmod(0755); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
 		return err
 	}
 	sc.subprocOut, sc.subprocErr = helpers.RunCommandAsUIDEnv(1002, 1002, env, tmp.Name(), "-test.run=^TestHelperSubproc$")
