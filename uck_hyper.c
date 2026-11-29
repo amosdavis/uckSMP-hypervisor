@@ -156,7 +156,7 @@ static u32 uck_hyper_pick_node(void)
 	if (uck_state.num_nodes == 0)
 		return 0; /* No remote nodes, keep local */
 
-	/* Weighted fair scheduling: score = cpu_count * 100 - current_load * 50
+	/* Weighted fair scheduling with per-CPU load normalization.
 	 * Higher score = better target for fork distribution */
 	{
 		int best_node = -1;
@@ -165,15 +165,15 @@ static u32 uck_hyper_pick_node(void)
 
 		for (i = 0; i < uck_state.num_nodes; i++) {
 			struct uck_remote_node *node = &uck_state.nodes[i];
+			u32 cpus = node->stats.nr_cpus ? node->stats.nr_cpus : 1;
 			int score;
 
 			if (!node->alive || node->suspect)
 				continue;
 
-			/* Multi-factor scoring */
-			score = node->stats.nr_cpus * 100;
-			score -= node->stats.load_avg * 50;
-			score -= node->stats.nr_running * 10;
+			score = 10000 + (int)cpus -
+				(int)((node->stats.load_avg * 500 +
+				       node->stats.nr_running * 200) / cpus);
 
 			if (score > best_score) {
 				best_score = score;
@@ -200,6 +200,8 @@ static u32 uck_hyper_pick_node(void)
 			}
 		}
 
+		uck_state.nodes[best_node].stats.nr_running++;
+		uck_state.nodes[best_node].stats.load_avg += 2;
 		target_node = uck_state.nodes[best_node].info.node_id;
 	}
 
@@ -213,7 +215,7 @@ static u32 uck_hyper_pick_node(void)
  * Policy:
  *   - Parent must be registered for SMP
  *   - Child inherits SMP registration
- *   - Alternate children across nodes (round-robin)
+ *   - Distribute children across nodes by CPU-normalized load
  *   - First child always stays local (to avoid startup latency)
  */
 static bool uck_hyper_should_distribute(pid_t parent_pid, pid_t child_pid)

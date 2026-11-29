@@ -87,6 +87,13 @@ func (sc *networkingContext) opsWorkThroughProxy() error {
 }
 
 func (sc *networkingContext) nodesCommunicateSimultaneously(n int) error {
+	dev, err := helpers.OpenUCK()
+	if err != nil {
+		return err
+	}
+	defer dev.Close()
+	_ = dev.CreateRegion(401, 4096*2, 1)
+
 	var wg sync.WaitGroup
 	errs := make(chan error, n)
 	for i := 0; i < n; i++ {

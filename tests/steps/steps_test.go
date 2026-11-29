@@ -69,7 +69,11 @@ func TestHelperSubproc(t *testing.T) {
 	case "mmap":
 		os.Exit(0)
 	case "read":
-		_ = mem[0]
+		var sum uint64
+		for i := 0; i < len(mem); i += 4096 {
+			sum += uint64(mem[i])
+		}
+		fmt.Printf("SUM:%d\n", sum)
 		os.Exit(0)
 	case "overcommit":
 		pages := int(size / 4096)
@@ -109,17 +113,21 @@ func TestHelperSubproc(t *testing.T) {
 		fmt.Printf("RESULTS:%s\n", strings.Join(parts, ","))
 		os.Exit(0)
 	case "seq_read":
+		var sum uint64
 		for p := 0; p < 90 && (p+1)*4096 <= len(mem); p++ {
-			_ = mem[p*4096]
+			sum += uint64(mem[p*4096])
 		}
+		fmt.Printf("SUM:%d\n", sum)
 		os.Exit(0)
 	case "rand_read":
+		var sum uint64
 		jumps := []int{90, 5, 110, 2, 75, 19, 102, 1, 60, 12}
 		for _, p := range jumps {
 			if (p+1)*4096 <= len(mem) {
-				_ = mem[p*4096]
+				sum += uint64(mem[p*4096])
 			}
 		}
+		fmt.Printf("SUM:%d\n", sum)
 		os.Exit(0)
 	}
 }

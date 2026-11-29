@@ -24,12 +24,15 @@ struct uck_node_ratelimit {
 	spinlock_t lock;
 };
 
-static struct uck_node_ratelimit node_limits[UCK_MAX_NODES];
+#define UCK_RATELIMIT_SLOTS 128
+
+static struct uck_node_ratelimit node_limits[UCK_RATELIMIT_SLOTS];
 static int num_node_limits;
+static DEFINE_SPINLOCK(node_limits_lock);
 
 /* Module parameters for rate limits */
 static unsigned int uck_page_req_rate = 1000;  /* per second per node */
-static unsigned int uck_ioctl_rate = 100;       /* per second per process */
+static unsigned int uck_ioctl_rate = 10000;     /* per second per process */
 
 module_param(uck_page_req_rate, uint, 0644);
 MODULE_PARM_DESC(uck_page_req_rate, "Max page requests per node per second");
@@ -78,15 +81,28 @@ bool uck_ratelimit_check_net(u32 node_id)
 	}
 
 	/* Unknown node, allow but register it */
-	if (num_node_limits < UCK_MAX_NODES) {
+	spin_lock_irqsave(&node_limits_lock, flags);
+	if (num_node_limits < UCK_RATELIMIT_SLOTS) {
 		i = num_node_limits++;
-		node_limits[i].node_id = node_id;
-		node_limits[i].tokens = uck_page_req_rate;
-		node_limits[i].last_refill = jiffies;
-		node_limits[i].max_tokens = uck_page_req_rate;
-		node_limits[i].refill_rate = uck_page_req_rate;
-		spin_lock_init(&node_limits[i].lock);
+	} else {
+		unsigned long oldest = node_limits[0].last_refill;
+
+		i = 0;
+		for (int j = 1; j < UCK_RATELIMIT_SLOTS; j++) {
+			if (time_before(node_limits[j].last_refill, oldest)) {
+				oldest = node_limits[j].last_refill;
+				i = j;
+			}
+		}
 	}
+	node_limits[i].node_id = node_id;
+	node_limits[i].tokens = uck_page_req_rate > 0 ?
+		uck_page_req_rate - 1 : 0;
+	node_limits[i].last_refill = jiffies;
+	node_limits[i].max_tokens = uck_page_req_rate;
+	node_limits[i].refill_rate = uck_page_req_rate;
+	spin_lock_init(&node_limits[i].lock);
+	spin_unlock_irqrestore(&node_limits_lock, flags);
 
 	return true;
 }
@@ -101,7 +117,7 @@ int uck_ratelimit_init(void)
 	int i;
 
 	num_node_limits = 0;
-	for (i = 0; i < UCK_MAX_NODES; i++) {
+	for (i = 0; i < UCK_RATELIMIT_SLOTS; i++) {
 		memset(&node_limits[i], 0, sizeof(node_limits[i]));
 		spin_lock_init(&node_limits[i].lock);
 	}
