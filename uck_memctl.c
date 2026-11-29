@@ -21,6 +21,7 @@ MODULE_PARM_DESC(uck_max_pages_pct,
 
 /* Optional explicit page limit override (0 = calculate from percentage) */
 static unsigned long uck_max_pages_override = 0;
+static unsigned long uck_applied_override = 0;
 module_param_named(max_pages, uck_max_pages_override, ulong, 0644);
 MODULE_PARM_DESC(max_pages,
 		 "Explicit max UCK pages override (0 = use percentage)");
@@ -41,7 +42,7 @@ bool uck_memctl_can_alloc(unsigned int nr_pages)
 	if (override_pages > 0) {
 		uck_state.max_pages_total = override_pages;
 		uck_state.max_pages = override_pages;
-	} else if (uck_state.max_pages_total == 0) {
+	} else if (uck_state.max_pages_total == 0 || uck_applied_override != 0) {
 		/* Calculate based on system memory */
 		struct sysinfo si;
 		si_meminfo(&si);
@@ -49,6 +50,7 @@ bool uck_memctl_can_alloc(unsigned int nr_pages)
 			si.totalram * uck_max_pages_pct / 100;
 		uck_state.max_pages = uck_state.max_pages_total;
 	}
+	uck_applied_override = override_pages;
 
 	max_pages = uck_state.max_pages_total;
 	current_pages = uck_state.current_pages_total;
