@@ -39,7 +39,7 @@ static int uck_proc_nodes_show(struct seq_file *m, void *v)
 	for (i = 0; i < uck_state.num_nodes; i++) {
 		struct uck_remote_node *node = &uck_state.nodes[i];
 		seq_printf(m, "%-6u %-6u %-12llu %-12llu %-8u %-8u %-6s\n",
-			   node->stats.node_id,
+			   node->info.node_id,
 			   node->stats.nr_cpus,
 			   node->stats.total_mem / 1024,
 			   node->stats.free_mem / 1024,

@@ -17,17 +17,17 @@ import (
 )
 
 type securityContext struct {
-	device         *helpers.UCKDevice
-	lastError      error
-	lastOutput     string
-	regionID       uint64
-	regionSize     uint64
-	authBefore     uint64
+	device          *helpers.UCKDevice
+	lastError       error
+	lastOutput      string
+	regionID        uint64
+	regionSize      uint64
+	authBefore      uint64
 	ratelimitBefore uint64
-	pagesBefore    uint64
-	auditBeforeLen int
-	subprocErr     error
-	subprocOut     string
+	pagesBefore     uint64
+	auditBeforeLen  int
+	subprocErr      error
+	subprocOut      string
 }
 
 func initSecuritySteps(ctx *godog.ScenarioContext) {
@@ -272,7 +272,23 @@ func (sc *securityContext) anotherUserAttemptsToAccess(user string) error {
 		fmt.Sprintf("UCK_SUBPROC_REGION=%d", sc.regionID),
 		fmt.Sprintf("UCK_SUBPROC_SIZE=%d", sc.regionSize),
 	}
-	sc.subprocOut, sc.subprocErr = helpers.RunCommandAsUIDEnv(1002, 1002, env, os.Args[0], "-test.run=^TestHelperSubproc$")
+	content, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp("", "uck_acl_test_")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	if _, err := tmp.Write(content); err != nil {
+		return err
+	}
+	if err := tmp.Chmod(0755); err != nil {
+		return err
+	}
+	sc.subprocOut, sc.subprocErr = helpers.RunCommandAsUIDEnv(1002, 1002, env, tmp.Name(), "-test.run=^TestHelperSubproc$")
 	return nil
 }
 
@@ -309,7 +325,14 @@ func (sc *securityContext) aRegionIsCreatedAndWritten() error {
 	if err != nil {
 		return err
 	}
-	sc.pagesBefore, _ = helpers.ParseProcCounter(pagesOut, "allocated")
+	for _, line := range strings.Split(pagesOut, "\n") {
+		if strings.Contains(line, "Total allocated:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 3 {
+				fmt.Sscanf(fields[2], "%d", &sc.pagesBefore)
+			}
+		}
+	}
 	if sc.pagesBefore == 0 {
 		return fmt.Errorf("expected allocated pages > 0 after writing")
 	}
