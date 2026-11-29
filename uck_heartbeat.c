@@ -192,7 +192,26 @@ static int uck_heartbeat_thread(void *data)
 			}
 		}
 
-		msleep_interruptible(interval);
+		/* Sleep in 100ms chunks so runtime interval changes take effect quickly */
+		{
+			unsigned int slept = 0;
+			while (!kthread_should_stop() &&
+			       uck_state.net_running && slept < interval) {
+				unsigned int cur_iv =
+					READ_ONCE(uck_hb_interval_ms);
+				unsigned int chunk;
+
+				if (cur_iv < 100)
+					cur_iv = 100;
+				interval = cur_iv;
+				if (slept >= interval)
+					break;
+				chunk = min_t(unsigned int, 100U,
+					      interval - slept);
+				msleep_interruptible(chunk);
+				slept += chunk;
+			}
+		}
 	}
 
 	pr_info("uck: heartbeat thread stopped\n");

@@ -100,8 +100,8 @@ func startMockMigReceiver(dropMidTransfer bool) (net.Listener, uint16, chan uint
 					case helpers.UCK_MSG_MIGRATE_REQ:
 						conn.Write(helpers.MakeMsgHeader(helpers.UCK_MSG_MIGRATE_ACCEPT, 4, 0, 0, 0, 0, epoch))
 					case helpers.UCK_MSG_PROC_STATE:
-						if len(payload) >= 176 {
-							threadsCh <- helpers.GetU32(payload[172:176])
+						if len(payload) >= 192 {
+							threadsCh <- helpers.GetU32(payload[188:192])
 						}
 						if dropMidTransfer {
 							return // abruptly drop connection mid-migration
@@ -296,7 +296,7 @@ func (sc *migrationContext) networkDropsMidMigration() error {
 	// Also exercise kernel receiver abort path on incomplete transfer
 	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", helpers.UCK_PORT_DEFAULT), 3*time.Second)
 	if err == nil {
-		stateHdr := make([]byte, 184)
+		stateHdr := make([]byte, 200)
 		helpers.PutU32(stateHdr[0:4], 1)
 		helpers.PutU32(stateHdr[4:8], 7777)
 		conn.Write(helpers.MakeMsgHeader(helpers.UCK_MSG_PROC_STATE, 1, 0, 0, uint32(len(stateHdr)), 0, 0))
@@ -343,11 +343,11 @@ func (sc *migrationContext) pageCorruptedDuringTransfer() error {
 	}
 	defer conn.Close()
 
-	stateHdr := make([]byte, 184)
+	stateHdr := make([]byte, 200)
 	helpers.PutU32(stateHdr[0:4], 1)
 	helpers.PutU32(stateHdr[4:8], 8888)
 	crc := helpers.CRC32IEEE(stateHdr)
-	helpers.PutU32(stateHdr[176:180], crc)
+	helpers.PutU32(stateHdr[192:196], crc)
 
 	conn.Write(helpers.MakeMsgHeader(helpers.UCK_MSG_PROC_STATE, 1, 0, 0, uint32(len(stateHdr)), 0, 0))
 	conn.Write(stateHdr)

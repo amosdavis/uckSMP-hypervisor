@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,6 +129,7 @@ func startMockPageOwner(pattern uint32, delay time.Duration, page0Fetches *atomi
 }
 
 func (sc *concurrencyContext) concurrentPageFault() error {
+	runtime.GOMAXPROCS(64)
 	sc.fetchCount.Store(0)
 	ln, port, err := startMockPageOwner(0xCAFEBABE, 60*time.Millisecond, &sc.fetchCount)
 	if err != nil {

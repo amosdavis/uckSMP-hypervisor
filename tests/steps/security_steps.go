@@ -363,15 +363,15 @@ func (sc *securityContext) aProcessIsMigrated() error {
 	if err := os.MkdirAll("/run/uck", 0700); err != nil {
 		return err
 	}
-	stateHdr := make([]byte, 184)
+	stateHdr := make([]byte, 200)
 	helpers.PutU32(stateHdr[0:4], 1)     // src_node
 	helpers.PutU32(stateHdr[4:8], 4242)  // synthetic pid
 	helpers.PutU64(stateHdr[8:16], 0)    // nr_vmas
 	helpers.PutU64(stateHdr[16:24], 0)   // nr_pages
-	helpers.PutU32(stateHdr[168:172], 0) // nr_fds
-	helpers.PutU32(stateHdr[172:176], 0) // nr_threads
+	helpers.PutU32(stateHdr[184:188], 0) // nr_fds
+	helpers.PutU32(stateHdr[188:192], 0) // nr_threads
 	crc := helpers.CRC32IEEE(stateHdr)
-	helpers.PutU32(stateHdr[176:180], crc)
+	helpers.PutU32(stateHdr[192:196], crc)
 
 	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", helpers.UCK_PORT_DEFAULT), 5*time.Second)
 	if err != nil {

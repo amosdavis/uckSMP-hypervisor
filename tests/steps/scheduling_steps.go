@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/cucumber/godog"
 	"github.com/uckSMP/tests/helpers"
@@ -177,13 +178,13 @@ func (sc *schedulingContext) lowCPUHighMem() error {
 	sc.migToHighMem.Store(0)
 	sc.migToLowMem.Store(0)
 
-	// Node 2: low CPU (load=10), 99% memory pressure
-	pHighMem, err := sc.startMockMigNode(2, 2, 10, 1024*1024*1024, 10*1024*1024, &sc.migToHighMem)
+	// Node 2: low CPU (load=1), 99% memory pressure
+	pHighMem, err := sc.startMockMigNode(2, 2, 1, 1024*1024*1024, 10*1024*1024, &sc.migToHighMem)
 	if err != nil {
 		return err
 	}
-	// Node 3: higher CPU (load=15), 10% memory pressure
-	pLowMem, err := sc.startMockMigNode(3, 2, 15, 1024*1024*1024, 920*1024*1024, &sc.migToLowMem)
+	// Node 3: slightly higher CPU (load=2), 10% memory pressure
+	pLowMem, err := sc.startMockMigNode(3, 2, 2, 1024*1024*1024, 920*1024*1024, &sc.migToLowMem)
 	if err != nil {
 		return err
 	}
@@ -203,30 +204,54 @@ func (sc *schedulingContext) lowCPUHighMem() error {
 	sc.addedNodes = append(sc.addedNodes, 3)
 
 	_ = helpers.TCPSend("127.0.0.1", helpers.UCK_PORT_DEFAULT,
-		helpers.BuildSignedHeartbeat(2, 2, 1024*1024*1024, 10*1024*1024, 10, 1, 0, 0))
+		helpers.BuildSignedHeartbeat(2, 2, 1024*1024*1024, 10*1024*1024, 1, 1, 0, 0))
 	_ = helpers.TCPSend("127.0.0.1", helpers.UCK_PORT_DEFAULT,
-		helpers.BuildSignedHeartbeat(3, 2, 1024*1024*1024, 920*1024*1024, 15, 1, 0, 0))
+		helpers.BuildSignedHeartbeat(3, 2, 1024*1024*1024, 920*1024*1024, 2, 1, 0, 0))
 	return nil
 }
 
 func (sc *schedulingContext) loadBalancerAvoids() error {
 	if os.Geteuid() != 0 {
-		return fmt.Errorf("root required to run UID 1000 worker for load balancer")
+		return fmt.Errorf("root required for load balancer scheduling test")
 	}
-	// Spawn UID 1000 CPU workers so load balancer picks a migratable user process
-	var cmds []*exec.Cmd
-	for i := 0; i < 4; i++ {
-		c := exec.Command("sh", "-c", "while true; do :; done")
-		_, _ = c, i
+
+	targetCmd := exec.Command("sleep", "30")
+	if err := targetCmd.Start(); err != nil {
+		return err
 	}
-	// Use helpers.RunCommandAsUID or sh via su/runuser; cleaner: run background subprocesses via TestHelperSubproc
-	for i := 0; i < 4; i++ {
-		// Launch non-root cpu burn via setpriv/runuser if available, or Go Credential
+	defer func() {
+		if targetCmd.Process != nil {
+			_ = targetCmd.Process.Kill()
+			_ = targetCmd.Wait()
+		}
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	dev, err := helpers.OpenUCK()
+	if err != nil {
+		return err
+	}
+	defer dev.Close()
+
+	sreq := helpers.SMPReq{PID: uint32(targetCmd.Process.Pid)}
+	if err := dev.Ioctl(helpers.UCK_IOC_ENABLE_SMP, unsafe.Pointer(&sreq)); err != nil {
+		return fmt.Errorf("enable smp for target failed: %w", err)
+	}
+
+	// Keep 2 background goroutines runnable so local load exceeds 1.5x avg_load
+	stopBusy := make(chan struct{})
+	defer close(stopBusy)
+	for i := 0; i < 2; i++ {
 		go func() {
-			_, _ = helpers.RunCommandAsUID(1000, 1000, "sh", "-c", "end=$(( $(date +%s) + 12 )); while [ $(date +%s) -lt $end ]; do :; done")
+			for {
+				select {
+				case <-stopBusy:
+					return
+				default:
+				}
+			}
 		}()
 	}
-	_ = cmds
 
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
@@ -238,9 +263,9 @@ func (sc *schedulingContext) loadBalancerAvoids() error {
 		}
 		// Refresh heartbeats so nodes stay alive during 15s wait
 		_ = helpers.TCPSend("127.0.0.1", helpers.UCK_PORT_DEFAULT,
-			helpers.BuildSignedHeartbeat(2, 2, 1024*1024*1024, 10*1024*1024, 10, 1, 0, 0))
+			helpers.BuildSignedHeartbeat(2, 2, 1024*1024*1024, 10*1024*1024, 1, 1, 0, 0))
 		_ = helpers.TCPSend("127.0.0.1", helpers.UCK_PORT_DEFAULT,
-			helpers.BuildSignedHeartbeat(3, 2, 1024*1024*1024, 920*1024*1024, 15, 1, 0, 0))
+			helpers.BuildSignedHeartbeat(3, 2, 1024*1024*1024, 920*1024*1024, 2, 1, 0, 0))
 		time.Sleep(1 * time.Second)
 	}
 	return fmt.Errorf("load balancer did not migrate to low-memory-pressure node 3 within timeout")

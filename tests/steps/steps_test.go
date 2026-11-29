@@ -81,6 +81,7 @@ func TestFeatures(t *testing.T) {
 	if os.Getenv("UCK_SUBPROC_MODE") != "" {
 		return
 	}
+	runtime.GOMAXPROCS(64)
 	suite := godog.TestSuite{
 		ScenarioInitializer: InitializeScenario,
 		Options: &godog.Options{

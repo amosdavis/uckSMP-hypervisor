@@ -186,8 +186,13 @@ func ComputeHMACSHA256(secret string, data []byte) []byte {
 	return mac.Sum(nil)
 }
 
+// CRC32IEEE computes the un-inverted IEEE CRC-32 matching Linux kernel crc32(0, data, len).
 func CRC32IEEE(data []byte) uint32 {
-	return crc32.ChecksumIEEE(data)
+	var crc uint32
+	for _, b := range data {
+		crc = crc32.IEEETable[byte(crc)^b] ^ (crc >> 8)
+	}
+	return crc
 }
 
 func BuildSignedHeartbeat(srcNode, nrCPUs uint32, totalMem, freeMem uint64, loadAvg, nrRunning, cpuFeatures, epoch uint32) []byte {
