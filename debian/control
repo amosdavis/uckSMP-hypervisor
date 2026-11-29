@@ -33,3 +33,5 @@ Description: UCK SMP Hypervisor - userspace tools
   - uck_run: parallel runner for distributed command execution
   - uck_test: shared memory test tool
   - uck_restore: process restore stub for migrated processes
+  - uck_execd: privilege-separated execution daemon
+  - uck_netd: authenticated networking proxy daemon

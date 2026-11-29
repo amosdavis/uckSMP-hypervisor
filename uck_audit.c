@@ -18,7 +18,7 @@
 
 struct uck_audit_entry {
 	u64 timestamp_ns;
-	u32 event_type;
+	char event[32];
 	char message[128];
 };
 
@@ -38,6 +38,7 @@ void uck_audit_log(const char *event, const char *fmt, ...)
 	spin_lock_irqsave(&audit_lock, flags);
 	entry = &audit_ring[idx];
 	entry->timestamp_ns = ktime_get_real_ns();
+	strscpy(entry->event, event, sizeof(entry->event));
 	va_start(args, fmt);
 	vsnprintf(entry->message, sizeof(entry->message), fmt, args);
 	va_end(args);
@@ -72,7 +73,8 @@ static int uck_proc_audit_show(struct seq_file *m, void *v)
 		struct uck_audit_entry *e = &audit_ring[idx];
 		if (e->timestamp_ns == 0)
 			continue;
-		seq_printf(m, "[%llu] %s\n", e->timestamp_ns, e->message);
+		seq_printf(m, "[%llu] %s: %s\n", e->timestamp_ns, e->event,
+			   e->message);
 	}
 	spin_unlock_irqrestore(&audit_lock, flags);
 

@@ -3,8 +3,8 @@
 package helpers
 
 import (
-	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -13,61 +13,6 @@ import (
 	"time"
 	"unsafe"
 )
-
-const (
-	UCK_DEVICE       = "/dev/uck"
-	UCK_IOC_MAGIC    = 'U'
-	UCK_MAX_NODES    = 16
-	UCK_MAX_REGIONS  = 64
-	UCK_PORT_DEFAULT = 9999
-)
-
-// Ioctl command numbers matching uck.h
-const (
-	UCK_IOC_SET_NODE      = 0x40104501 // _IOW('U', 1, uck_node_info)
-	UCK_IOC_ADD_NODE      = 0x40104502
-	UCK_IOC_CREATE_REGION = 0x40184503
-	UCK_IOC_JOIN_REGION   = 0x40184504
-	UCK_IOC_GET_STATUS    = 0x80104505
-	UCK_IOC_MIGRATE_PROC  = 0x40084506
-	UCK_IOC_GET_CLUSTER   = 0x80184507
-	UCK_IOC_REMOTE_EXEC   = 0xC3044508
-	UCK_IOC_GET_JOBS      = 0xC38C4509
-	UCK_IOC_ENABLE_SMP    = 0x4008450A
-	UCK_IOC_FUTEX         = 0xC018450B
-	UCK_IOC_NODE_LEAVE    = 0x0000450C
-	UCK_IOC_GET_CGROUP    = 0x8020450D
-)
-
-// NodeInfo mirrors struct uck_node_info
-type NodeInfo struct {
-	NodeID uint32
-	IPAddr uint32
-	Port   uint16
-	Flags  uint16
-}
-
-// ClusterInfo mirrors struct uck_cluster_info
-type ClusterInfo struct {
-	NumNodes     uint32
-	TotalCPUs    uint32
-	TotalMem     uint64
-	TotalFree    uint64
-	TotalRunning uint32
-}
-
-// MigrateReq mirrors struct uck_migrate_req
-type MigrateReq struct {
-	PID      uint32
-	DestNode uint32
-}
-
-// RegionInfo mirrors struct uck_region_info
-type RegionInfo struct {
-	RegionID  uint64
-	Size      uint64
-	OwnerNode uint32
-}
 
 // UCKDevice wraps the /dev/uck file descriptor
 type UCKDevice struct {
@@ -88,6 +33,11 @@ func (d *UCKDevice) Close() error {
 	return syscall.Close(d.fd)
 }
 
+// FD returns the underlying file descriptor
+func (d *UCKDevice) FD() int {
+	return d.fd
+}
+
 // Ioctl performs an ioctl on the device
 func (d *UCKDevice) Ioctl(cmd uintptr, arg unsafe.Pointer) error {
 	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(d.fd), cmd, uintptr(arg))
@@ -97,9 +47,92 @@ func (d *UCKDevice) Ioctl(cmd uintptr, arg unsafe.Pointer) error {
 	return nil
 }
 
+// IoctlRet performs an ioctl and returns both the integer return value and error
+func (d *UCKDevice) IoctlRet(cmd uintptr, arg unsafe.Pointer) (int, error) {
+	r1, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(d.fd), cmd, uintptr(arg))
+	if errno != 0 {
+		return int(r1), errno
+	}
+	return int(r1), nil
+}
+
 // SetNode sets the local node identity
 func (d *UCKDevice) SetNode(info *NodeInfo) error {
 	return d.Ioctl(UCK_IOC_SET_NODE, unsafe.Pointer(info))
+}
+
+// AddNode registers a remote node
+func (d *UCKDevice) AddNode(nodeID uint32, ip string, port uint16) error {
+	info := NodeInfo{
+		NodeID: nodeID,
+		IPAddr: IPToUint32(ip),
+		Port:   port,
+	}
+	return d.Ioctl(UCK_IOC_ADD_NODE, unsafe.Pointer(&info))
+}
+
+// ForceNodeState forces a remote node state / flags for fault-injection tests
+func (d *UCKDevice) ForceNodeState(nodeID uint32, ip string, port uint16, flags uint16) error {
+	info := NodeInfo{
+		NodeID: nodeID,
+		IPAddr: IPToUint32(ip),
+		Port:   port,
+		Flags:  flags,
+	}
+	return d.Ioctl(UCK_IOC_FORCE_NODE_STATE, unsafe.Pointer(&info))
+}
+
+// CreateRegion creates a shared memory region
+func (d *UCKDevice) CreateRegion(regionID, size uint64, ownerNode uint32) error {
+	info := RegionInfo{
+		RegionID:  regionID,
+		Size:      size,
+		OwnerNode: ownerNode,
+	}
+	return d.Ioctl(UCK_IOC_CREATE_REGION, unsafe.Pointer(&info))
+}
+
+// JoinRegion joins an existing shared memory region
+func (d *UCKDevice) JoinRegion(regionID, size uint64, ownerNode uint32) error {
+	info := RegionInfo{
+		RegionID:  regionID,
+		Size:      size,
+		OwnerNode: ownerNode,
+	}
+	return d.Ioctl(UCK_IOC_JOIN_REGION, unsafe.Pointer(&info))
+}
+
+// SetRegionACL sets per-region Unix ACLs
+func (d *UCKDevice) SetRegionACL(regionID uint64, uid, gid, mode uint32) error {
+	acl := RegionACL{
+		RegionID: regionID,
+		OwnerUID: uid,
+		OwnerGID: gid,
+		Mode:     mode,
+	}
+	return d.Ioctl(UCK_IOC_SET_REGION_ACL, unsafe.Pointer(&acl))
+}
+
+// FutexOp invokes UCK_IOC_FUTEX
+func (d *UCKDevice) FutexOp(regionID, offset uint64, op, val uint32) (int, error) {
+	req := FutexReq{
+		RegionID: regionID,
+		Offset:   offset,
+		Op:       op,
+		Val:      val,
+	}
+	return d.IoctlRet(UCK_IOC_FUTEX, unsafe.Pointer(&req))
+}
+
+// MmapRegion maps a shared memory region via /dev/uck
+func (d *UCKDevice) MmapRegion(regionID, size uint64) ([]byte, error) {
+	offset := int64(regionID) * int64(os.Getpagesize())
+	return syscall.Mmap(d.fd, offset, int(size), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+}
+
+// MunmapRegion unmaps a previously mapped shared memory region
+func MunmapRegion(data []byte) error {
+	return syscall.Munmap(data)
 }
 
 // GetCluster returns cluster info
@@ -107,15 +140,6 @@ func (d *UCKDevice) GetCluster() (*ClusterInfo, error) {
 	var info ClusterInfo
 	err := d.Ioctl(UCK_IOC_GET_CLUSTER, unsafe.Pointer(&info))
 	return &info, err
-}
-
-// IPToUint32 converts an IP string to network-byte-order uint32
-func IPToUint32(ip string) uint32 {
-	parsed := net.ParseIP(ip).To4()
-	if parsed == nil {
-		return 0
-	}
-	return binary.BigEndian.Uint32(parsed)
 }
 
 // IsModuleLoaded checks if uck.ko is loaded
@@ -145,16 +169,51 @@ func WaitForPort(host string, port int, timeout time.Duration) error {
 			conn.Close()
 			return nil
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
 	return fmt.Errorf("timeout waiting for %s:%d", host, port)
 }
 
-// RunCommand runs a command and returns stdout
+// RunCommand runs a command and returns combined output
 func RunCommand(name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+// RunCommandAsUID runs a command with the specified UID/GID credentials.
+func RunCommandAsUID(uid, gid uint32, name string, args ...string) (string, error) {
+	cmd := exec.Command(name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Credential: &syscall.Credential{Uid: uid, Gid: gid},
+	}
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// RunCommandAsUIDEnv runs a command with UID/GID credentials and extra environment vars.
+func RunCommandAsUIDEnv(uid, gid uint32, env []string, name string, args ...string) (string, error) {
+	cmd := exec.Command(name, args...)
+	cmd.Env = append(os.Environ(), env...)
+	if uid != 0 || gid != 0 {
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Credential: &syscall.Credential{Uid: uid, Gid: gid},
+		}
+	}
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func IsEOPNOTSUPP(err error) bool {
+	return err == syscall.EOPNOTSUPP
+}
+
+func IsETIMEDOUT(err error) bool {
+	return err == syscall.ETIMEDOUT
+}
+
+func IsEACCES(err error) bool {
+	return err == syscall.EACCES || err == syscall.EPERM
 }
 
 // CheckDmesg searches kernel log for a pattern
@@ -194,10 +253,11 @@ func TCPSendRecv(host string, port int, data []byte, respLen int) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	resp := make([]byte, respLen)
-	n, err := conn.Read(resp)
+	_, err = io.ReadFull(conn, resp)
 	if err != nil {
 		return nil, err
 	}
-	return resp[:n], nil
+	return resp, nil
 }

@@ -4,67 +4,13 @@ package helpers
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
-	"strings"
 	"time"
+	"unsafe"
 )
-
-const (
-	UCK_DEVICE       = "/dev/uck"
-	UCK_IOC_MAGIC    = 'U'
-	UCK_MAX_NODES    = 16
-	UCK_MAX_REGIONS  = 64
-	UCK_PORT_DEFAULT = 9999
-)
-
-// Ioctl command numbers matching uck.h
-const (
-	UCK_IOC_SET_NODE      = 0x40104501
-	UCK_IOC_ADD_NODE      = 0x40104502
-	UCK_IOC_CREATE_REGION = 0x40184503
-	UCK_IOC_JOIN_REGION   = 0x40184504
-	UCK_IOC_GET_STATUS    = 0x80104505
-	UCK_IOC_MIGRATE_PROC  = 0x40084506
-	UCK_IOC_GET_CLUSTER   = 0x80184507
-	UCK_IOC_REMOTE_EXEC   = 0xC3044508
-	UCK_IOC_GET_JOBS      = 0xC38C4509
-	UCK_IOC_ENABLE_SMP    = 0x4008450A
-	UCK_IOC_FUTEX         = 0xC018450B
-	UCK_IOC_NODE_LEAVE    = 0x0000450C
-	UCK_IOC_GET_CGROUP    = 0x8020450D
-)
-
-// NodeInfo mirrors struct uck_node_info
-type NodeInfo struct {
-	NodeID uint32
-	IPAddr uint32
-	Port   uint16
-	Flags  uint16
-}
-
-// ClusterInfo mirrors struct uck_cluster_info
-type ClusterInfo struct {
-	NumNodes     uint32
-	TotalCPUs    uint32
-	TotalMem     uint64
-	TotalFree    uint64
-	TotalRunning uint32
-}
-
-// MigrateReq mirrors struct uck_migrate_req
-type MigrateReq struct {
-	PID      uint32
-	DestNode uint32
-}
-
-// RegionInfo mirrors struct uck_region_info
-type RegionInfo struct {
-	RegionID  uint64
-	Size      uint64
-	OwnerNode uint32
-}
 
 // UCKDevice wraps the /dev/uck file descriptor
 type UCKDevice struct {
@@ -81,23 +27,69 @@ func (d *UCKDevice) Close() error {
 	return fmt.Errorf("uck device is only available on Linux")
 }
 
+// FD returns the underlying file descriptor
+func (d *UCKDevice) FD() int {
+	return -1
+}
+
+// Ioctl performs an ioctl on the device
+func (d *UCKDevice) Ioctl(cmd uintptr, arg unsafe.Pointer) error {
+	return fmt.Errorf("uck ioctl is only available on Linux")
+}
+
+// IoctlRet performs an ioctl and returns integer value
+func (d *UCKDevice) IoctlRet(cmd uintptr, arg unsafe.Pointer) (int, error) {
+	return -1, fmt.Errorf("uck ioctl is only available on Linux")
+}
+
 // SetNode sets the local node identity
 func (d *UCKDevice) SetNode(info *NodeInfo) error {
 	return fmt.Errorf("uck device is only available on Linux")
 }
 
+// AddNode registers a remote node
+func (d *UCKDevice) AddNode(nodeID uint32, ip string, port uint16) error {
+	return fmt.Errorf("uck device is only available on Linux")
+}
+
+// ForceNodeState forces node state
+func (d *UCKDevice) ForceNodeState(nodeID uint32, ip string, port uint16, flags uint16) error {
+	return fmt.Errorf("uck device is only available on Linux")
+}
+
+// CreateRegion creates a shared memory region
+func (d *UCKDevice) CreateRegion(regionID, size uint64, ownerNode uint32) error {
+	return fmt.Errorf("uck device is only available on Linux")
+}
+
+// JoinRegion joins a shared memory region
+func (d *UCKDevice) JoinRegion(regionID, size uint64, ownerNode uint32) error {
+	return fmt.Errorf("uck device is only available on Linux")
+}
+
+// SetRegionACL sets per-region Unix ACLs
+func (d *UCKDevice) SetRegionACL(regionID uint64, uid, gid, mode uint32) error {
+	return fmt.Errorf("uck device is only available on Linux")
+}
+
+// FutexOp invokes UCK_IOC_FUTEX
+func (d *UCKDevice) FutexOp(regionID, offset uint64, op, val uint32) (int, error) {
+	return -1, fmt.Errorf("uck device is only available on Linux")
+}
+
+// MmapRegion maps a shared memory region
+func (d *UCKDevice) MmapRegion(regionID, size uint64) ([]byte, error) {
+	return nil, fmt.Errorf("uck mmap is only available on Linux")
+}
+
+// MunmapRegion unmaps a shared memory region
+func MunmapRegion(data []byte) error {
+	return fmt.Errorf("uck mmap is only available on Linux")
+}
+
 // GetCluster returns cluster info
 func (d *UCKDevice) GetCluster() (*ClusterInfo, error) {
 	return nil, fmt.Errorf("uck device is only available on Linux")
-}
-
-// IPToUint32 converts an IP string to network-byte-order uint32
-func IPToUint32(ip string) uint32 {
-	parsed := net.ParseIP(ip).To4()
-	if parsed == nil {
-		return 0
-	}
-	return (uint32(parsed[0]) << 24) | (uint32(parsed[1]) << 16) | (uint32(parsed[2]) << 8) | uint32(parsed[3])
 }
 
 // IsModuleLoaded checks if uck.ko is loaded (always false on non-Linux)
@@ -119,7 +111,7 @@ func WaitForPort(host string, port int, timeout time.Duration) error {
 			conn.Close()
 			return nil
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
 	return fmt.Errorf("timeout waiting for %s:%d", host, port)
 }
@@ -129,6 +121,28 @@ func RunCommand(name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+// RunCommandAsUID runs a command with the specified UID/GID credentials.
+func RunCommandAsUID(uid, gid uint32, name string, args ...string) (string, error) {
+	return "", fmt.Errorf("credential switching is only available on Linux")
+}
+
+// RunCommandAsUIDEnv runs a command with UID/GID credentials and extra env vars.
+func RunCommandAsUIDEnv(uid, gid uint32, env []string, name string, args ...string) (string, error) {
+	return "", fmt.Errorf("credential switching is only available on Linux")
+}
+
+func IsEOPNOTSUPP(err error) bool {
+	return false
+}
+
+func IsETIMEDOUT(err error) bool {
+	return false
+}
+
+func IsEACCES(err error) bool {
+	return false
 }
 
 // CheckDmesg searches kernel log for a pattern (not available on non-Linux)
@@ -165,12 +179,9 @@ func TCPSendRecv(host string, port int, data []byte, respLen int) ([]byte, error
 		return nil, err
 	}
 	resp := make([]byte, respLen)
-	n, err := conn.Read(resp)
+	_, err = io.ReadFull(conn, resp)
 	if err != nil {
 		return nil, err
 	}
-	return resp[:n], nil
+	return resp, nil
 }
-
-// suppress unused import warnings
-var _ = strings.Contains

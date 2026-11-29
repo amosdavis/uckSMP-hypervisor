@@ -83,7 +83,8 @@ static struct uck_remote_node *uck_find_least_loaded(void)
 
 /*
  * Find a suitable process to migrate away.
- * Picks the longest-running user process that is:
+ * Picks the longest-running UCK-tracked user process that is:
+ *   - Registered in the UCK SMP domain (uck_hyper_is_tracked)
  *   - Not a kernel thread
  *   - Not PID 1 or 2
  *   - Single-threaded
@@ -101,13 +102,12 @@ static struct task_struct *uck_pick_migratable(void)
 			continue;
 		if (task->flags & PF_KTHREAD)
 			continue;
+		if (!uck_hyper_is_tracked(task->pid))
+			continue;
 		if (task->signal->nr_threads > 1)
 			continue;
 		/* Skip session leaders (init, login, shells) */
 		if (is_global_init(task))
-			continue;
-		/* Skip all system/root processes (only migrate user procs) */
-		if (__kuid_val(task_uid(task)) == 0)
 			continue;
 		/* Skip infrastructure */
 		if (strncmp(task->comm, "uck", 3) == 0)
@@ -148,6 +148,10 @@ static int uck_loadbal_thread(void *data)
 		msleep_interruptible(LOADBAL_INTERVAL_MS);
 
 		if (!uck_state.loadbal_enabled)
+			continue;
+
+		/* Never migrate while quorum is lost (degraded mode) */
+		if (uck_quorum_is_degraded())
 			continue;
 
 		uck_get_cluster_info(&cinfo);

@@ -39,7 +39,7 @@ static int uck_proc_nodes_show(struct seq_file *m, void *v)
 	for (i = 0; i < uck_state.num_nodes; i++) {
 		struct uck_remote_node *node = &uck_state.nodes[i];
 		seq_printf(m, "%-6u %-6u %-12llu %-12llu %-8u %-8u %-6s\n",
-			   node->stats.node_id,
+			   node->info.node_id,
 			   node->stats.nr_cpus,
 			   node->stats.total_mem / 1024,
 			   node->stats.free_mem / 1024,
@@ -227,21 +227,51 @@ static int uck_errors_show(struct seq_file *m, void *v)
 		   atomic_long_read(&uck_state.err_futex));
 	seq_printf(m, "  page_fault: %lu\n",
 		   atomic_long_read(&uck_state.err_page_fault));
+	seq_printf(m, "  page_fetch: %lu\n",
+		   atomic_long_read(&uck_state.err_page_fetch));
+	return 0;
+}
+
+/* /proc/uck/migrations - Migration statistics */
+static int uck_migrations_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "Migrations:\n");
+	seq_printf(m, "  total:   %lu\n",
+		   atomic_long_read(&uck_state.total_migrations));
+	seq_printf(m, "  failed:  %lu\n",
+		   atomic_long_read(&uck_state.err_migrate));
 	return 0;
 }
 
 /* /proc/uck/config - Configuration dump */
 static int uck_config_show(struct seq_file *m, void *v)
 {
+	char subsys_buf[128];
+	int prefetch_win = READ_ONCE(uck_state.last_prefetch_window);
+
+	uck_subsys_list_names(subsys_buf, sizeof(subsys_buf));
+
 	seq_printf(m, "Configuration:\n");
-	seq_printf(m, "  protocol_version: %u\n", UCK_PROTOCOL_VERSION);
-	seq_printf(m, "  cluster_epoch:    %u\n", uck_state.cluster_epoch);
-	seq_printf(m, "  quorum_state:     %s\n",
-		   uck_state.quorum_active ? "active" : "degraded");
-	seq_printf(m, "  max_tasks/node:   %u\n",
+	seq_printf(m, "  protocol_version:      %u\n", UCK_PROTOCOL_VERSION);
+	seq_printf(m, "  arch:                  %s\n", uck_arch_name());
+	seq_printf(m, "  cpu_features:          0x%llx\n",
+		   uck_state.local_cpu_features);
+	seq_printf(m, "  cluster_epoch:         %u\n",
+		   uck_state.cluster_epoch);
+	seq_printf(m, "  quorum_state:          %s\n",
+		   uck_quorum_is_degraded() ? "degraded" : "active");
+	seq_printf(m, "  heartbeat_interval_ms: %u\n",
+		   uck_state.heartbeat_interval_ms ?
+			uck_state.heartbeat_interval_ms :
+			UCK_HEARTBEAT_INTERVAL_MS);
+	seq_printf(m, "  tls_enabled:           %s\n",
+		   uck_tls_is_enabled() ? "yes" : "no");
+	seq_printf(m, "  max_tasks/node:        %u\n",
 		   uck_state.max_tasks_per_node);
-	seq_printf(m, "  max_pages:        %llu\n",
-		   uck_state.max_pages);
+	seq_printf(m, "  max_pages:             %llu\n",
+		   uck_state.max_pages_total);
+	seq_printf(m, "  prefetch_window:       %d\n", prefetch_win);
+	seq_printf(m, "  subsystems:            %s\n", subsys_buf);
 	return 0;
 }
 
@@ -270,6 +300,8 @@ int uck_sysinfo_init(void)
 	proc_create_single("latency", 0444, uck_state.proc_dir, uck_latency_show);
 	proc_create_single("pages", 0444, uck_state.proc_dir, uck_pages_show);
 	proc_create_single("errors", 0444, uck_state.proc_dir, uck_errors_show);
+	proc_create_single("migrations", 0444, uck_state.proc_dir,
+			   uck_migrations_show);
 	proc_create_single("config", 0444, uck_state.proc_dir, uck_config_show);
 
 	pr_info("uck: /proc/uck created\n");
@@ -281,6 +313,7 @@ void uck_sysinfo_exit(void)
 	remove_proc_entry("latency", uck_state.proc_dir);
 	remove_proc_entry("pages", uck_state.proc_dir);
 	remove_proc_entry("errors", uck_state.proc_dir);
+	remove_proc_entry("migrations", uck_state.proc_dir);
 	remove_proc_entry("config", uck_state.proc_dir);
 
 	if (uck_state.proc_jobs)

@@ -14,9 +14,10 @@ override_dh_auto_install:
 	cp uck_main.c uck_region.c uck_page.c uck_net.c uck_heartbeat.c \
 	   uck_sysinfo.c uck_proc.c uck_migrate.c uck_load.c uck_exec.c \
 	   uck_hyper.c uck_batch.c uck_futex.c uck_cgroup.c uck_rdma.c \
-	   uck_join.c \
-	   uck.h uck_internal.h Kbuild Makefile \
+	   uck_join.c uck_audit.c uck_ratelimit.c uck_quorum.c uck_memctl.c \
+	   uck_subsys.c uck_subsys.h uck.h uck_internal.h Kbuild Makefile \
 	   debian/ucksmp-dkms/usr/src/ucksmp-0.1.0/
+	cp -r arch debian/ucksmp-dkms/usr/src/ucksmp-0.1.0/
 	install -m 644 debian/dkms.conf \
 	   debian/ucksmp-dkms/usr/src/ucksmp-0.1.0/dkms.conf
 	# Userspace tools
@@ -27,9 +28,11 @@ override_dh_auto_install:
 	install -m 755 uck_run debian/ucksmp-tools/usr/sbin/uck_run
 	install -m 755 uck_test debian/ucksmp-tools/usr/sbin/uck_test
 	install -m 755 uck_restore debian/ucksmp-tools/usr/sbin/uck_restore
+	install -m 755 uck_execd debian/ucksmp-tools/usr/sbin/uck_execd
+	install -m 755 uck_netd debian/ucksmp-tools/usr/sbin/uck_netd
 
 override_dh_auto_clean:
-	rm -f uckd uck_test uckctl uck_restore uck_run uck_smp
+	rm -f uckd uck_test uckctl uck_restore uck_run uck_smp uck_execd uck_netd
 
 override_dh_dkms:
 	dh_dkms -pucksmp-dkms -V 0.1.0

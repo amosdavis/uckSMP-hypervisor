@@ -32,6 +32,11 @@ int uck_create_region(struct uck_region_info *info)
 	region->pages = RB_ROOT;
 	mutex_init(&region->lock);
 	region->active = true;
+	region->mapping = NULL;
+	region->mmap_pgoff = 0;
+	region->last_fault_index = 0;
+	region->sequential_count = 0;
+	region->prefetch_window = UCK_PREFETCH_WINDOW;
 
 	/* Initialize ACL with caller's credentials */
 	region->acl.region_id = info->region_id;
@@ -40,6 +45,7 @@ int uck_create_region(struct uck_region_info *info)
 	region->acl.mode = 0600;  /* Owner read/write by default */
 
 	uck_state.num_regions++;
+	uck_subsys_notify_all(UCK_EVENT_REGION_CREATE, region);
 
 	return 0;
 }
@@ -87,6 +93,8 @@ void uck_cleanup_regions(void)
 	int i;
 	for (i = 0; i < uck_state.num_regions; i++) {
 		if (uck_state.regions[i].active) {
+			uck_subsys_notify_all(UCK_EVENT_REGION_DESTROY,
+					      &uck_state.regions[i]);
 			uck_page_free_all(&uck_state.regions[i]);
 			uck_state.regions[i].active = false;
 		}

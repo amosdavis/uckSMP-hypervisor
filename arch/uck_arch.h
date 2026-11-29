@@ -11,6 +11,9 @@
 
 #include <linux/types.h>
 
+struct task_struct;
+struct page;
+
 /* Maximum register state size in bytes */
 #define UCK_MAX_REG_STATE 512
 

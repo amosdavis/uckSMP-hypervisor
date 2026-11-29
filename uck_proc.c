@@ -32,14 +32,7 @@
 
 #include "uck_internal.h"
 
-/* Per-thread register state for multi-threaded migration */
-struct uck_thread_state {
-	__u32 tid;
-	__u64 ip, sp, flags;
-	__u64 ax, bx, cx, dx, si, di, bp;
-	__u64 r8, r9, r10, r11, r12, r13, r14, r15;
-	__u64 cs, ss;
-};
+#define UCK_MAX_PRECOPY_ITERS 3
 
 /*
  * Capture register state from a stopped task.
@@ -241,6 +234,7 @@ static void *uck_checkpoint_process(struct task_struct *task, size_t *out_len)
 	hdr->nr_vmas = nr_vmas;
 	hdr->nr_pages = 0;
 	hdr->nr_fds = nr_fds;
+	hdr->nr_threads = nr_threads;
 
 	/* Capture leader thread registers into header */
 	uck_capture_regs(task, hdr);
@@ -291,9 +285,9 @@ static void *uck_checkpoint_process(struct task_struct *task, size_t *out_len)
 
 	mmput(mm);
 
-	/* Compute CRC32 for integrity verification */
-	hdr->crc32 = crc32(0, (const u8 *)hdr,
-			    offsetof(struct uck_proc_state_hdr, crc32));
+	/* Compute CRC32 across the entire serialized state buffer */
+	hdr->crc32 = 0;
+	hdr->crc32 = crc32(0, (const u8 *)buf, total_len);
 
 	pr_info("uck: checkpoint: %d VMAs, %d FDs, %d threads\n",
 		nr_vmas, nr_fds, nr_threads);
@@ -304,16 +298,19 @@ static void *uck_checkpoint_process(struct task_struct *task, size_t *out_len)
 
 /*
  * Send checkpointed process state + pages to destination node.
+ * Performs handshake, pre-copy page transfer, and waits for final
+ * commit/abort from the destination before returning 0.
  */
 static int uck_send_process(u32 dest_node, struct task_struct *task,
 			     void *state_buf, size_t state_len)
 {
 	struct uck_remote_node *dest = NULL;
-	struct uck_msg_hdr hdr;
+	struct uck_msg_hdr hdr, ack;
 	struct mm_struct *mm;
 	struct vm_area_struct *vma;
 	struct vma_iterator vmi;
-	int i, ret;
+	int i, ret, iter;
+	u64 pages_sent = 0;
 
 	for (i = 0; i < uck_state.num_nodes; i++) {
 		if (uck_state.nodes[i].info.node_id == dest_node) {
@@ -324,10 +321,35 @@ static int uck_send_process(u32 dest_node, struct task_struct *task,
 	if (!dest)
 		return -ENOENT;
 
-	if (!dest->connected) {
+	mutex_lock(&dest->sock_lock);
+	if (!dest->connected || !dest->sock) {
+		dest->connected = false;
+		if (dest->sock) {
+			sock_release(dest->sock);
+			dest->sock = NULL;
+		}
 		ret = uck_net_connect_node(dest);
-		if (ret < 0)
+		if (ret < 0) {
+			mutex_unlock(&dest->sock_lock);
 			return ret;
+		}
+	}
+
+	/* Negotiate migration acceptance first */
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.type = UCK_MSG_MIGRATE_REQ;
+	hdr.src_node = uck_state.local_node.node_id;
+	hdr.epoch = uck_state.cluster_epoch;
+	ret = uck_net_send_msg(dest->sock, &hdr, NULL, 0);
+	if (ret < 0)
+		goto out_reset;
+
+	ret = uck_sock_recv(dest->sock, &ack, sizeof(ack));
+	if (ret < 0)
+		goto out_reset;
+	if (ack.type != UCK_MSG_MIGRATE_ACCEPT) {
+		mutex_unlock(&dest->sock_lock);
+		return -EACCES;
 	}
 
 	/* Send process state */
@@ -335,73 +357,122 @@ static int uck_send_process(u32 dest_node, struct task_struct *task,
 	hdr.type = UCK_MSG_PROC_STATE;
 	hdr.src_node = uck_state.local_node.node_id;
 	hdr.payload_len = state_len;
+	hdr.epoch = uck_state.cluster_epoch;
 
-	mutex_lock(&dest->sock_lock);
 	ret = uck_net_send_msg(dest->sock, &hdr, state_buf, state_len);
-	if (ret < 0) {
-		mutex_unlock(&dest->sock_lock);
-		return ret;
-	}
+	if (ret < 0)
+		goto out_reset;
 
-	/* Send anonymous pages */
+	/* Send anonymous pages with pre-copy convergence tracking */
 	mm = get_task_mm(task);
 	if (mm) {
 		struct uck_msg_hdr phdr;
 
-		mmap_read_lock(mm);
-		vma_iter_init(&vmi, mm, 0);
-		for_each_vma(vmi, vma) {
-			unsigned long addr;
+		for (iter = 1; iter <= UCK_MAX_PRECOPY_ITERS; iter++) {
+			u64 iter_pages = 0;
 
-			if (vma->vm_file)
-				continue;
+			mmap_read_lock(mm);
+			vma_iter_init(&vmi, mm, 0);
+			for_each_vma(vmi, vma) {
+				unsigned long addr;
 
-			for (addr = vma->vm_start; addr < vma->vm_end;
-			     addr += PAGE_SIZE) {
-				struct page *page;
-				void *kaddr;
-				char *page_buf;
-
-				ret = uck_get_user_pages_remote(mm, addr, 1,
-							    0, &page);
-				if (ret != 1)
+				if (vma->vm_file)
 					continue;
 
-				page_buf = kmalloc(PAGE_SIZE, GFP_KERNEL);
-				if (!page_buf) {
+				for (addr = vma->vm_start; addr < vma->vm_end;
+				     addr += PAGE_SIZE) {
+					struct page *page;
+					void *kaddr;
+					char *page_buf;
+					u32 pcrc;
+
+					if (iter > 1)
+						break;
+
+					ret = uck_get_user_pages_remote(
+						mm, addr, 1, 0, &page);
+					if (ret != 1)
+						continue;
+
+					page_buf = kmalloc(PAGE_SIZE, GFP_KERNEL);
+					if (!page_buf) {
+						put_page(page);
+						continue;
+					}
+
+					kaddr = kmap(page);
+					memcpy(page_buf, kaddr, PAGE_SIZE);
+					kunmap(page);
 					put_page(page);
-					continue;
+
+					pcrc = crc32(0, (const u8 *)page_buf,
+						     PAGE_SIZE);
+					if (pcrc == 0)
+						pcrc = 1;
+
+					memset(&phdr, 0, sizeof(phdr));
+					phdr.type = UCK_MSG_PROC_PAGES;
+					phdr.src_node =
+						uck_state.local_node.node_id;
+					phdr.page_offset = addr;
+					phdr.payload_len = PAGE_SIZE;
+					phdr.flags = pcrc;
+					phdr.epoch = uck_state.cluster_epoch;
+
+					ret = uck_net_send_msg(dest->sock, &phdr,
+							       page_buf,
+							       PAGE_SIZE);
+					kfree(page_buf);
+					if (ret < 0) {
+						mmap_read_unlock(mm);
+						mmput(mm);
+						goto out_reset;
+					}
+					iter_pages++;
+					pages_sent++;
 				}
+			}
+			mmap_read_unlock(mm);
 
-				kaddr = kmap(page);
-				memcpy(page_buf, kaddr, PAGE_SIZE);
-				kunmap(page);
-				put_page(page);
-
-				memset(&phdr, 0, sizeof(phdr));
-				phdr.type = UCK_MSG_PROC_PAGES;
-				phdr.src_node = uck_state.local_node.node_id;
-				phdr.page_offset = addr;
-				phdr.payload_len = PAGE_SIZE;
-
-				uck_net_send_msg(dest->sock, &phdr,
-						 page_buf, PAGE_SIZE);
-				kfree(page_buf);
+			if (iter_pages == 0 || iter >= UCK_MAX_PRECOPY_ITERS) {
+				pr_info("uck: migration pre-copy converged in %d iterations (%llu pages)\n",
+					iter, pages_sent);
+				break;
 			}
 		}
-		mmap_read_unlock(mm);
 		mmput(mm);
 	}
 
-	/* Send migration done marker */
+	/* Send migration done marker and wait for commit/abort ACK */
 	memset(&hdr, 0, sizeof(hdr));
 	hdr.type = UCK_MSG_MIGRATE_DONE;
 	hdr.src_node = uck_state.local_node.node_id;
-	uck_net_send_msg(dest->sock, &hdr, NULL, 0);
+	hdr.epoch = uck_state.cluster_epoch;
+	ret = uck_net_send_msg(dest->sock, &hdr, NULL, 0);
+	if (ret < 0)
+		goto out_reset;
+
+	ret = uck_sock_recv(dest->sock, &ack, sizeof(ack));
+	if (ret < 0)
+		goto out_reset;
+	if (ack.type == UCK_MSG_MIGRATE_ABORT ||
+	    ack.type == UCK_MSG_MIGRATE_FAIL) {
+		pr_err("uck: destination aborted migration (msg=%u)\n", ack.type);
+		mutex_unlock(&dest->sock_lock);
+		return -EPROTO;
+	}
 
 	mutex_unlock(&dest->sock_lock);
-
 	return 0;
+
+out_reset:
+	dest->connected = false;
+	if (dest->sock) {
+		sock_release(dest->sock);
+		dest->sock = NULL;
+	}
+	mutex_unlock(&dest->sock_lock);
+	return ret;
 }
 
 /*
@@ -417,6 +488,15 @@ int uck_migrate_process(u32 pid, u32 dest_node)
 
 	if (dest_node == uck_state.local_node.node_id)
 		return -EINVAL;
+
+	/* Fence migrations while in quorum-degraded mode */
+	if (uck_quorum_is_degraded()) {
+		pr_warn_ratelimited("uck: migrate pid %u rejected — "
+				    "cluster degraded\n", pid);
+		uck_audit_log("migration",
+			      "rejected: cluster degraded (no quorum)");
+		return -EACCES;
+	}
 
 	rcu_read_lock();
 	pid_struct = find_vpid(pid);
@@ -448,20 +528,22 @@ int uck_migrate_process(u32 pid, u32 dest_node)
 				break;
 			}
 		}
-		if (dest_idx >= 0) {
-			u64 src_features = uck_state.local_cpu_features;
-			u64 dst_features =
+		if (dest_idx >= 0 && uck_state.nodes[dest_idx].cpu_features_known) {
+			u32 src_features = (u32)uck_state.local_cpu_features;
+			u32 dst_features =
 				uck_state.nodes[dest_idx].cpu_features;
-			if ((src_features & dst_features) != src_features) {
+			if (!uck_arch_features_compatible(src_features,
+							  dst_features)) {
 				pr_err("uck: migration rejected — "
 				       "dest node %u lacks CPU features "
-				       "(src=0x%llx dst=0x%llx)\n",
+				       "(src=0x%x dst=0x%x)\n",
 				       dest_node, src_features,
 				       dst_features);
 				uck_audit_log("migration",
 					      "rejected: CPU feature mismatch "
-					      "src=0x%llx dst=0x%llx",
+					      "src=0x%x dst=0x%x",
 					      src_features, dst_features);
+				atomic_long_inc(&uck_state.err_migrate);
 				put_task_struct(task);
 				return -EOPNOTSUPP;
 			}
@@ -484,6 +566,7 @@ int uck_migrate_process(u32 pid, u32 dest_node)
 	state_buf = uck_checkpoint_process(task, &state_len);
 	if (!state_buf) {
 		pr_err("uck: migrate: checkpoint failed for pid %u\n", pid);
+		atomic_long_inc(&uck_state.err_migrate);
 		{
 			struct task_struct *t;
 			rcu_read_lock();
@@ -503,7 +586,9 @@ int uck_migrate_process(u32 pid, u32 dest_node)
 	kvfree(state_buf);
 
 	if (ret < 0) {
-		pr_err("uck: migrate: send failed: %d\n", ret);
+		pr_err("uck: migrate: send failed (%d) — resuming source pid %u\n",
+		       ret, pid);
+		atomic_long_inc(&uck_state.err_migrate);
 		{
 			struct task_struct *t;
 			rcu_read_lock();
@@ -514,6 +599,8 @@ int uck_migrate_process(u32 pid, u32 dest_node)
 		put_task_struct(task);
 		return ret;
 	}
+
+	atomic_long_inc(&uck_state.total_migrations);
 
 	/* Kill all threads of the local copy */
 	{

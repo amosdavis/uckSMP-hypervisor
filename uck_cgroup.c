@@ -20,9 +20,16 @@
 #include "uck_internal.h"
 
 /*
- * Update local cgroup statistics by scanning processes.
- * In a production system this would hook into actual cgroup controllers;
- * here we approximate by scanning runnable user tasks.
+ * Update local cgroup statistics.
+ *
+ * Accounts UCK-distributed workloads: processes spawned by the exec
+ * engine or fork distribution are tagged with "uck" in their comm
+ * (kthreads are named uck_job_*, uck_*). CPU time is taken from the
+ * scheduler's per-task runtime counter (sum_exec_runtime, ns) and
+ * memory from the mm counters (file + anon pages).
+ *
+ * The old heuristic counted every non-root process on the machine,
+ * which wildly over-reported on multi-user systems.
  */
 int uck_cgroup_update_local(void)
 {
@@ -34,28 +41,49 @@ int uck_cgroup_update_local(void)
 	rcu_read_lock();
 	for_each_process(task) {
 		struct mm_struct *mm;
+		struct task_struct *t;
 
 		if (task->flags & PF_KTHREAD)
 			continue;
 		if (task->pid <= 2)
 			continue;
-		/* Count non-kernel tasks as part of the UCK workload */
-		if (__kuid_val(task_uid(task)) == 0) {
-			/* Only count root tasks that are UCK infrastructure */
-			if (strncmp(task->comm, "uck", 3) != 0)
-				continue;
-		}
+
+		/*
+		 * Count tasks that are part of the UCK workload:
+		 * - UCK daemons/tools/restored stubs (comm starts with "uck")
+		 * - processes registered under SMP fork distribution
+		 */
+		if (strncmp(task->comm, "uck", 3) != 0 &&
+		    !uck_hyper_is_tracked(task->pid) &&
+		    !uck_hyper_is_tracked(task->tgid))
+			continue;
 
 		nr_tasks++;
-		cpu_usage += task->se.sum_exec_runtime;
 
+		/* Aggregate user + system CPU time across the thread group */
+		for_each_thread(task, t) {
+			u64 utime = 0, stime = 0;
+
+			task_cputime_adjusted(t, &utime, &stime);
+			cpu_usage += utime + stime;
+		}
+
+		task_lock(task);
 		mm = task->mm;
 		if (mm) {
 			mem_usage += get_mm_counter(mm, MM_FILEPAGES) * PAGE_SIZE;
 			mem_usage += get_mm_counter(mm, MM_ANONPAGES) * PAGE_SIZE;
 		}
+		task_unlock(task);
 	}
 	rcu_read_unlock();
+
+	uck_state.local_cgroup_stats.node_id =
+		uck_state.local_node.node_id;
+	uck_state.local_cgroup_stats.nr_tasks = nr_tasks;
+	uck_state.local_cgroup_stats.cpu_usage_ns = cpu_usage;
+	uck_state.local_cgroup_stats.mem_usage = mem_usage;
+	uck_state.local_cgroup_stats.mem_limit = 0; /* unlimited */
 
 	/* Enforce task limit per node */
 	if (uck_state.max_tasks_per_node > 0 &&
@@ -64,19 +92,6 @@ int uck_cgroup_update_local(void)
 			nr_tasks, uck_state.max_tasks_per_node);
 		return -ENOSPC;
 	}
-
-	/* Enforce page limit */
-	if (!uck_memctl_can_alloc(mem_usage / PAGE_SIZE)) {
-		pr_warn("uck: memory limit reached\n");
-		return -ENOMEM;
-	}
-
-	uck_state.local_cgroup_stats.node_id =
-		uck_state.local_node.node_id;
-	uck_state.local_cgroup_stats.nr_tasks = nr_tasks;
-	uck_state.local_cgroup_stats.cpu_usage_ns = cpu_usage;
-	uck_state.local_cgroup_stats.mem_usage = mem_usage;
-	uck_state.local_cgroup_stats.mem_limit = 0; /* unlimited */
 
 	return 0;
 }

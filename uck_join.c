@@ -21,6 +21,7 @@
 
 #include <linux/slab.h>
 #include <linux/delay.h>
+#include <linux/sched/signal.h>
 
 #include "uck_internal.h"
 
@@ -47,15 +48,35 @@ void uck_handle_node_announce(struct socket *client, struct uck_msg_hdr *hdr)
 	new_info = ann.info;
 
 	/* Epoch validation: returning nodes must have current epoch */
-	if (ann.epoch != 0 && ann.epoch < uck_state.cluster_epoch) {
+	if ((ann.epoch != 0 && ann.epoch < uck_state.cluster_epoch) ||
+	    (hdr->epoch != 0 && hdr->epoch < uck_state.cluster_epoch)) {
+		u32 stale = ann.epoch ? ann.epoch : hdr->epoch;
+
 		pr_warn("uck: rejecting stale node %u with epoch %u "
 			"(current epoch %u)\n",
-			new_info.node_id, ann.epoch,
+			new_info.node_id, stale,
 			uck_state.cluster_epoch);
 		uck_audit_log("node_join",
 			      "rejected stale node %u epoch %u (current %u)",
-			      new_info.node_id, ann.epoch,
+			      new_info.node_id, stale,
 			      uck_state.cluster_epoch);
+		atomic_long_inc(&uck_state.err_auth);
+
+		/* Inform returning node of current epoch so it can adopt it */
+		memset(&resp_hdr, 0, sizeof(resp_hdr));
+		resp_hdr.type = UCK_MSG_NODE_ANNOUNCE_ACK;
+		resp_hdr.src_node = uck_state.local_node.node_id;
+		resp_hdr.payload_len = sizeof(resp_ann);
+		resp_hdr.flags = 1; /* rejected: stale epoch */
+		resp_hdr.epoch = uck_state.cluster_epoch;
+
+		memset(&resp_ann, 0, sizeof(resp_ann));
+		resp_ann.info = uck_state.local_node;
+		resp_ann.stats = uck_state.local_stats;
+		resp_ann.epoch = uck_state.cluster_epoch;
+
+		uck_net_send_msg(client, &resp_hdr,
+				 &resp_ann, sizeof(resp_ann));
 		return;
 	}
 
@@ -68,6 +89,8 @@ void uck_handle_node_announce(struct socket *client, struct uck_msg_hdr *hdr)
 			uck_state.nodes[i].info = new_info;
 			uck_state.nodes[i].stats = ann.stats;
 			uck_state.nodes[i].alive = true;
+			uck_state.nodes[i].missed_heartbeats = 0;
+			uck_state.nodes[i].suspect = false;
 			uck_state.nodes[i].last_heartbeat = jiffies;
 			break;
 		}
@@ -79,10 +102,14 @@ void uck_handle_node_announce(struct socket *client, struct uck_msg_hdr *hdr)
 			int idx = uck_state.num_nodes - 1;
 			uck_state.nodes[idx].stats = ann.stats;
 			uck_state.nodes[idx].alive = true;
+			uck_state.nodes[idx].missed_heartbeats = 0;
+			uck_state.nodes[idx].suspect = false;
 			uck_state.nodes[idx].last_heartbeat = jiffies;
 		}
 	}
 	mutex_unlock(&uck_state.lock);
+
+	uck_quorum_check();
 
 	pr_info("uck: node %u announced (ip=0x%08x port=%u) %s\n",
 		new_info.node_id, new_info.ip_addr, new_info.port,
@@ -93,10 +120,13 @@ void uck_handle_node_announce(struct socket *client, struct uck_msg_hdr *hdr)
 	resp_hdr.type = UCK_MSG_NODE_ANNOUNCE_ACK;
 	resp_hdr.src_node = uck_state.local_node.node_id;
 	resp_hdr.payload_len = sizeof(resp_ann);
+	resp_hdr.epoch = uck_state.cluster_epoch;
 
 	memset(&resp_ann, 0, sizeof(resp_ann));
 	resp_ann.info = uck_state.local_node;
 	resp_ann.stats = uck_state.local_stats;
+	/* Carry current epoch so a rejoining node adopts it */
+	resp_ann.epoch = uck_state.cluster_epoch;
 
 	uck_net_send_msg(client, &resp_hdr, &resp_ann, sizeof(resp_ann));
 
@@ -108,6 +138,7 @@ void uck_handle_node_announce(struct socket *client, struct uck_msg_hdr *hdr)
 		bcast_hdr.type = UCK_MSG_NODE_ANNOUNCE;
 		bcast_hdr.src_node = uck_state.local_node.node_id;
 		bcast_hdr.payload_len = sizeof(ann);
+		bcast_hdr.epoch = uck_state.cluster_epoch;
 
 		for (i = 0; i < uck_state.num_nodes; i++) {
 			struct uck_remote_node *peer = &uck_state.nodes[i];
@@ -123,6 +154,36 @@ void uck_handle_node_announce(struct socket *client, struct uck_msg_hdr *hdr)
 
 	uck_audit_log("node_join", "node %u joined at 0x%08x:%u",
 		      new_info.node_id, new_info.ip_addr, new_info.port);
+}
+
+/*
+ * Handle incoming UCK_MSG_NODE_ANNOUNCE_ACK.
+ * Adopt the cluster's current epoch if higher than our own so a
+ * returning node synchronizes with the active cluster generation.
+ */
+void uck_handle_node_announce_ack(struct socket *client,
+				  struct uck_msg_hdr *hdr)
+{
+	struct uck_node_announce ann;
+	u32 peer_epoch;
+	int ret;
+
+	if (hdr->payload_len != sizeof(ann))
+		return;
+
+	ret = uck_sock_recv(client, &ann, sizeof(ann));
+	if (ret < 0)
+		return;
+
+	peer_epoch = ann.epoch ? ann.epoch : hdr->epoch;
+	if (peer_epoch > uck_state.cluster_epoch) {
+		uck_state.cluster_epoch = peer_epoch;
+		uck_audit_log("epoch",
+			      "adopted cluster epoch %u from node %u",
+			      peer_epoch, hdr->src_node);
+		pr_info("uck: adopted cluster epoch %u from node %u\n",
+			peer_epoch, hdr->src_node);
+	}
 }
 
 /*
@@ -172,7 +233,8 @@ void uck_handle_node_leave(struct socket *client, struct uck_msg_hdr *hdr)
 	}
 	mutex_unlock(&uck_state.lock);
 
-	uck_state.cluster_epoch++;
+	uck_epoch_increment();
+	uck_quorum_check();
 	uck_audit_log("node_leave", "node %u left, epoch now %u",
 		      leaving_node, uck_state.cluster_epoch);
 
@@ -180,24 +242,55 @@ void uck_handle_node_leave(struct socket *client, struct uck_msg_hdr *hdr)
 	memset(&ack, 0, sizeof(ack));
 	ack.type = UCK_MSG_NODE_LEAVE_ACK;
 	ack.src_node = uck_state.local_node.node_id;
+	ack.epoch = uck_state.cluster_epoch;
 	uck_sock_send(client, &ack, sizeof(ack));
 }
 
 /*
  * Initiate graceful departure from the cluster.
- * Notifies all peers so they can invalidate our pages.
+ * Migrates active tracked processes if a live peer exists, then notifies
+ * all peers so they can invalidate our pages.
  */
 int uck_node_leave_graceful(void)
 {
 	struct uck_msg_hdr hdr;
+	u32 dest_node = 0;
+	pid_t migrate_pids[16];
+	int nr_migrate = 0;
 	int i;
 
 	pr_info("uck: initiating graceful leave\n");
+
+	/* Find an alive peer to evacuate active SMP processes */
+	for (i = 0; i < uck_state.num_nodes; i++) {
+		if (uck_state.nodes[i].alive) {
+			dest_node = uck_state.nodes[i].info.node_id;
+			break;
+		}
+	}
+
+	if (dest_node != 0 && !uck_quorum_is_degraded()) {
+		struct task_struct *task;
+
+		rcu_read_lock();
+		for_each_process(task) {
+			if (task->flags & PF_KTHREAD || task->pid <= 2)
+				continue;
+			if (uck_hyper_is_tracked(task->pid) &&
+			    nr_migrate < 16)
+				migrate_pids[nr_migrate++] = task->pid;
+		}
+		rcu_read_unlock();
+
+		for (i = 0; i < nr_migrate; i++)
+			uck_migrate_process(migrate_pids[i], dest_node);
+	}
 
 	memset(&hdr, 0, sizeof(hdr));
 	hdr.type = UCK_MSG_NODE_LEAVE;
 	hdr.src_node = uck_state.local_node.node_id;
 	hdr.payload_len = 0;
+	hdr.epoch = uck_state.cluster_epoch;
 
 	for (i = 0; i < uck_state.num_nodes; i++) {
 		struct uck_remote_node *node = &uck_state.nodes[i];
@@ -206,8 +299,11 @@ int uck_node_leave_graceful(void)
 		uck_net_send_to_node(node->info.node_id, &hdr, sizeof(hdr));
 	}
 
+	uck_audit_log("shutdown",
+		      "graceful leave complete (evacuated=%d)", nr_migrate);
+
 	/* Wait briefly for ACKs */
-	msleep(500);
+	msleep(200);
 
 	pr_info("uck: graceful leave complete\n");
 	return 0;

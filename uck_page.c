@@ -64,17 +64,32 @@ struct uck_page_entry *uck_page_alloc_entry(struct uck_region *region,
 	return entry;
 }
 
-static void __maybe_unused uck_page_entry_release(struct kref *kref)
+static void uck_page_account_drop(struct uck_page_entry *entry)
 {
-	struct uck_page_entry *entry =
-		container_of(kref, struct uck_page_entry, refcount);
+	enum uck_page_state st = uck_page_get_state(entry);
+
+	if (st == UCK_PAGE_SHARED)
+		atomic_long_dec(&uck_state.pages_shared);
+	else if (st == UCK_PAGE_EXCLUSIVE || st == UCK_PAGE_MODIFIED)
+		atomic_long_dec(&uck_state.pages_exclusive);
+
 	if (entry->page) {
 		void *kaddr = page_address(entry->page);
 		if (kaddr)
 			memzero_explicit(kaddr, PAGE_SIZE);
-		__free_page(entry->page);
+		put_page(entry->page);
+		entry->page = NULL;
+		atomic_long_dec(&uck_state.total_pages);
 		uck_memctl_account_free(1);
 	}
+}
+
+static void __maybe_unused uck_page_entry_release(struct kref *kref)
+{
+	struct uck_page_entry *entry =
+		container_of(kref, struct uck_page_entry, refcount);
+
+	uck_page_account_drop(entry);
 	kfree(entry);
 }
 
@@ -87,13 +102,7 @@ void uck_page_free_all(struct uck_region *region)
 	while ((n = rb_first(&region->pages))) {
 		entry = container_of(n, struct uck_page_entry, rb_node);
 		rb_erase(n, &region->pages);
-		if (entry->page) {
-			void *kaddr = page_address(entry->page);
-			if (kaddr)
-				memzero_explicit(kaddr, PAGE_SIZE);
-			__free_page(entry->page);
-			uck_memctl_account_free(1);
-		}
+		uck_page_account_drop(entry);
 		kfree(entry);
 	}
 	mutex_unlock(&region->lock);

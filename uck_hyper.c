@@ -34,8 +34,25 @@
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/file.h>
+#include <linux/moduleparam.h>
 
 #include "uck_internal.h"
+
+static bool uck_hyper_active;
+static bool uck_exit_probe_registered;
+static unsigned int uck_max_tasks_param;
+module_param_named(max_tasks_per_node, uck_max_tasks_param, uint, 0644);
+MODULE_PARM_DESC(max_tasks_per_node,
+		 "Maximum tasks per node before keeping forks local (0=unlimited)");
+
+static inline u32 uck_get_max_tasks_per_node(void)
+{
+	u32 param = READ_ONCE(uck_max_tasks_param);
+
+	if (param > 0)
+		return param;
+	return READ_ONCE(uck_state.max_tasks_per_node);
+}
 
 /*
  * Tracked processes: processes that have opted into cluster-wide SMP.
@@ -114,6 +131,19 @@ void uck_hyper_unregister_pid(pid_t pid)
 	spin_unlock_irqrestore(&uck_tracked_lock, flags);
 }
 
+bool uck_hyper_is_tracked(pid_t pid)
+{
+	struct uck_tracked_proc *tp;
+	unsigned long flags;
+	bool found;
+
+	spin_lock_irqsave(&uck_tracked_lock, flags);
+	tp = uck_find_tracked(pid);
+	found = (tp != NULL);
+	spin_unlock_irqrestore(&uck_tracked_lock, flags);
+	return found;
+}
+
 /*
  * Pick the next node for fork distribution.
  * Uses weighted fair scheduling based on multi-factor scoring.
@@ -126,7 +156,7 @@ static u32 uck_hyper_pick_node(void)
 	if (uck_state.num_nodes == 0)
 		return 0; /* No remote nodes, keep local */
 
-	/* Weighted fair scheduling: score = cpu_count * 100 - current_load * 50
+	/* Weighted fair scheduling with per-CPU load normalization.
 	 * Higher score = better target for fork distribution */
 	{
 		int best_node = -1;
@@ -135,15 +165,15 @@ static u32 uck_hyper_pick_node(void)
 
 		for (i = 0; i < uck_state.num_nodes; i++) {
 			struct uck_remote_node *node = &uck_state.nodes[i];
+			u32 cpus = node->stats.nr_cpus ? node->stats.nr_cpus : 1;
 			int score;
 
 			if (!node->alive || node->suspect)
 				continue;
 
-			/* Multi-factor scoring */
-			score = node->stats.nr_cpus * 100;
-			score -= node->stats.load_avg * 50;
-			score -= node->stats.nr_running * 10;
+			score = 10000 + (int)cpus -
+				(int)((node->stats.load_avg * 500 +
+				       node->stats.nr_running * 200) / cpus);
 
 			if (score > best_score) {
 				best_score = score;
@@ -159,15 +189,19 @@ static u32 uck_hyper_pick_node(void)
 		/* Check resource limits on target node */
 		{
 			struct uck_remote_node *target = &uck_state.nodes[best_node];
-			if (target->cgroup_stats.nr_tasks >= uck_state.max_tasks_per_node) {
+			u32 max_tasks = uck_get_max_tasks_per_node();
+
+			if (max_tasks > 0 &&
+			    target->cgroup_stats.nr_tasks >= max_tasks) {
 				pr_info("uck: node %u at task limit (%u), "
 					"keeping fork local\n",
-					target->info.node_id,
-					uck_state.max_tasks_per_node);
+					target->info.node_id, max_tasks);
 				return 0;
 			}
 		}
 
+		uck_state.nodes[best_node].stats.nr_running++;
+		uck_state.nodes[best_node].stats.load_avg += 2;
 		target_node = uck_state.nodes[best_node].info.node_id;
 	}
 
@@ -181,7 +215,7 @@ static u32 uck_hyper_pick_node(void)
  * Policy:
  *   - Parent must be registered for SMP
  *   - Child inherits SMP registration
- *   - Alternate children across nodes (round-robin)
+ *   - Distribute children across nodes by CPU-normalized load
  *   - First child always stays local (to avoid startup latency)
  */
 static bool uck_hyper_should_distribute(pid_t parent_pid, pid_t child_pid)
@@ -191,6 +225,10 @@ static bool uck_hyper_should_distribute(pid_t parent_pid, pid_t child_pid)
 	bool distribute = false;
 
 	if (!uck_state.initialized || uck_state.num_nodes == 0)
+		return false;
+
+	/* Keep forks local while quorum is lost */
+	if (uck_quorum_is_degraded())
 		return false;
 
 	spin_lock_irqsave(&uck_tracked_lock, flags);
@@ -395,7 +433,14 @@ int uck_hyper_init(void)
 		pr_warn("uck_hyper: do_exit probe failed: %d (non-fatal)\n",
 			ret);
 		/* Non-fatal: tracked PIDs just won't be cleaned up on exit */
+		uck_exit_probe_registered = false;
+	} else {
+		uck_exit_probe_registered = true;
 	}
+
+	if (uck_max_tasks_param > 0)
+		uck_state.max_tasks_per_node = uck_max_tasks_param;
+	uck_hyper_active = true;
 
 	pr_info("uck_hyper: SMP hypervisor layer initialized "
 		"(fork interception active)\n");
@@ -409,8 +454,15 @@ void uck_hyper_stop(void)
 	unsigned long flags;
 	int bkt;
 
+	if (!uck_hyper_active)
+		return;
+	uck_hyper_active = false;
+
 	unregister_kretprobe(&uck_fork_probe);
-	unregister_kretprobe(&uck_exit_probe);
+	if (uck_exit_probe_registered) {
+		unregister_kretprobe(&uck_exit_probe);
+		uck_exit_probe_registered = false;
+	}
 
 	if (uck_hyper_wq) {
 		flush_workqueue(uck_hyper_wq);
