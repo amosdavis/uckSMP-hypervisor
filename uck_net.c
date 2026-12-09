@@ -33,6 +33,20 @@ struct uck_client_conn {
 	struct task_struct *task;
 };
 
+/*
+ * Idle-read timeout for accepted client sockets.
+ *
+ * uck_handle_client() blocks in uck_sock_recv() for its whole life, so
+ * without a timeout an idle peer pins its uck_client kthread and
+ * uck_client_conn forever. 60 s is comfortably more than three missed
+ * heartbeats at the default 2 s interval (UCK_HEARTBEAT_TIMEOUT_MS) plus
+ * the 5 s page-fetch budget, so a live-but-slow peer is never dropped,
+ * while a genuinely dead one is reaped well before module unload.
+ * SO_RCVTIMEO_OLD matches the type already used on the outbound sockets
+ * (uck_net_connect_node_raw) so this compiles the same on 6.1 and 6.19.
+ */
+#define UCK_CLIENT_IDLE_TIMEOUT_MS 60000
+
 struct uck_sock_io_work {
 	struct work_struct work;
 	struct completion done;
@@ -54,17 +68,55 @@ static DEFINE_MUTEX(uck_clients_lock);
 static LIST_HEAD(uck_clients_list);
 static struct workqueue_struct *uck_rpc_wq;
 
+/*
+ * The all-zero page sent back for a page that is not materialised yet.
+ *
+ * uck_handle_page_request() and uck_handle_batch_page_req() used to
+ * kzalloc(PAGE_SIZE) on every single request just to have zeros to send —
+ * a GFP_KERNEL allocation in the hot page-serve path for a page that is
+ * always the same bytes. It is one module-scoped constant now.
+ *
+ * Lifetime: allocated by uck_net_init(), freed by uck_net_exit(). Every
+ * reader is a uck_client kthread, and uck_net_stop() has already drained
+ * them by then. The page is never written, so concurrent readers of the
+ * same kmap'ed address are fine.
+ */
+static struct page *uck_zero_page;
+
+static void *uck_zero_kaddr(void)
+{
+	if (!uck_zero_page)
+		return NULL;
+	return kmap(uck_zero_page);
+}
+
+static void uck_zero_kunmap(void *kaddr)
+{
+	if (kaddr && uck_zero_page)
+		kunmap(uck_zero_page);
+}
+
 int uck_net_init(void)
 {
 	uck_rpc_wq = alloc_workqueue("uck_rpc_wq",
 				     WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
 	if (!uck_rpc_wq)
 		return -ENOMEM;
+
+	uck_zero_page = alloc_pages(GFP_KERNEL | __GFP_ZERO, 0);
+	if (!uck_zero_page)
+		pr_warn("uck: no zero page — serving zeros per request\n");
+
 	return 0;
 }
 
 void uck_net_exit(void)
 {
+	if (uck_zero_page) {
+		__free_pages(uck_zero_page, 0);
+		uck_zero_page = NULL;
+	}
+
 	if (uck_rpc_wq) {
 		destroy_workqueue(uck_rpc_wq);
 		uck_rpc_wq = NULL;
@@ -191,11 +243,6 @@ static void uck_handle_page_request(struct socket *client,
 	pgoff_t idx = hdr->page_offset >> PAGE_SHIFT;
 	bool downgrade = false;
 	void *kaddr;
-	char *zero_page;
-
-	zero_page = kzalloc(PAGE_SIZE, GFP_KERNEL);
-	if (!zero_page)
-		return;
 
 	mutex_lock(&uck_state.lock);
 	region = uck_find_region(hdr->region_id);
@@ -212,7 +259,6 @@ static void uck_handle_page_request(struct socket *client,
 		resp.flags = 1; /* error flag */
 		resp.payload_len = 0;
 		uck_sock_send(client, &resp, sizeof(resp));
-		kfree(zero_page);
 		return;
 	}
 
@@ -252,11 +298,12 @@ static void uck_handle_page_request(struct socket *client,
 		put_page(page);
 	} else {
 		/* Page not materialized yet, send zeros */
-		uck_sock_send(client, &resp, sizeof(resp));
-		uck_sock_send(client, zero_page, PAGE_SIZE);
-	}
+		void *zaddr = uck_zero_kaddr();
 
-	kfree(zero_page);
+		uck_sock_send(client, &resp, sizeof(resp));
+		uck_sock_send(client, zaddr, PAGE_SIZE);
+		uck_zero_kunmap(zaddr);
+	}
 }
 
 /* ---- Handle incoming invalidation ---- */
@@ -502,6 +549,24 @@ static int uck_listener_thread(void *data)
 		list_add_tail(&conn->list, &uck_clients_list);
 		mutex_unlock(&uck_clients_lock);
 
+		/*
+		 * Bound the read side so an idle peer does not pin a
+		 * uck_client kthread forever. A timeout returns -EAGAIN
+		 * from uck_sock_recv(), which uck_handle_client() treats as
+		 * "peer gone" and closes on.
+		 */
+		{
+			struct __kernel_old_timeval tv;
+
+			tv.tv_sec = UCK_CLIENT_IDLE_TIMEOUT_MS / 1000;
+			tv.tv_usec = (UCK_CLIENT_IDLE_TIMEOUT_MS % 1000) *
+				     1000;
+			sock_setsockopt(client, SOL_SOCKET, SO_RCVTIMEO_OLD,
+					KERNEL_SOCKPTR((char *)&tv), sizeof(tv));
+			sock_setsockopt(client, SOL_SOCKET, SO_SNDTIMEO_OLD,
+					KERNEL_SOCKPTR((char *)&tv), sizeof(tv));
+		}
+
 		t = kthread_run(uck_handle_client, conn, "uck_client");
 		if (IS_ERR(t)) {
 			mutex_lock(&uck_clients_lock);
@@ -599,6 +664,20 @@ void uck_net_stop(void)
 		list_for_each_entry(conn, &uck_clients_list, list) {
 			if (conn->sock)
 				kernel_sock_shutdown(conn->sock, SHUT_RDWR);
+			/*
+			 * Ask each client kthread to exit rather than hoping
+			 * the socket shutdown wakes it: it loops on
+			 * kthread_should_stop() and net_running, but a
+			 * kthread parked in uck_sock_recv() only notices on
+			 * socket activity. Requesting the stop makes the
+			 * exit deterministic. conn->task is cleared here so
+			 * the straggler reap below (which may run
+			 * concurrently with uck_handle_client()'s own
+			 * list_del + kfree) never touches it twice.
+			 */
+			if (conn->task)
+				kthread_stop(conn->task);
+			conn->task = NULL;
 		}
 	}
 	mutex_unlock(&uck_clients_lock);
@@ -612,6 +691,40 @@ void uck_net_stop(void)
 			break;
 		msleep(20);
 		wait_ms += 20;
+	}
+
+	/*
+	 * Reclaim anything that outlived the drain window instead of
+	 * silently falling through and leaking the conn.
+	 *
+	 * uck_handle_client() unlinks itself from uck_clients_list before it
+	 * frees conn, and the drain above already called kthread_stop() on
+	 * every conn and cleared conn->task, so a conn still on the list
+	 * here is one whose task is parked in uck_sock_recv() and has not
+	 * reached its own cleanup. Releasing its socket and freeing the conn
+	 * here closes the leak.
+	 */
+	if (wait_ms >= 3000) {
+		struct uck_client_conn *conn;
+
+		mutex_lock(&uck_clients_lock);
+		while (!list_empty(&uck_clients_list)) {
+			conn = list_first_entry(&uck_clients_list,
+						struct uck_client_conn, list);
+			list_del(&conn->list);
+			mutex_unlock(&uck_clients_lock);
+
+			pr_warn_ratelimited("uck: reaping client conn that "
+					    "outlived the 3s drain\n");
+			if (conn->sock) {
+				kernel_sock_shutdown(conn->sock, SHUT_RDWR);
+				sock_release(conn->sock);
+			}
+			kfree(conn);
+
+			mutex_lock(&uck_clients_lock);
+		}
+		mutex_unlock(&uck_clients_lock);
 	}
 
 	/* Close all remote node connections */
@@ -886,8 +999,13 @@ int uck_add_remote_node(struct uck_node_info *info)
 		}
 	}
 
+	/*
+	 * ENOSPC, not ENOMEM: the node table is full, not memory-starved.
+	 * Callers (uck_force_node_state, uck_handle_node_announce) branch on
+	 * the errno, and -ENOMEM made a full cluster look like an OOM.
+	 */
 	if (uck_state.num_nodes >= UCK_MAX_NODES)
-		return -ENOMEM;
+		return -ENOSPC;
 
 	uck_state.nodes[uck_state.num_nodes].info = *info;
 	uck_state.nodes[uck_state.num_nodes].sock = NULL;

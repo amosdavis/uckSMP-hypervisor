@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uck_migrate.c - Migration protocol handler (receiving side)
  *

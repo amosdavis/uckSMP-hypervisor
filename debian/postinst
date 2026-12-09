@@ -1,0 +1,83 @@
+#!/bin/sh
+# postinst - UCK SMP Hypervisor package maintainer script
+#
+# Runs for every ucksmp-* binary package.  Two jobs:
+#
+#   1. ucksmp-dkms: register the DKMS module so uck.ko is built for the
+#      running kernel.  dpkg runs postinst before the first boot of a fresh
+#      image, and dkms needs the running kernel's headers, so this is also
+#      where a missing-headers warning is surfaced rather than swallowed.
+#
+#   2. ucksmp-tools: reload the systemd units and enable the daemons, so an
+#      upgrade does not leave a stale uckd.service in the unit cache.
+#
+# Both are best-effort: a package install should not fail because DKMS could
+# not build (no headers on a minimal image) or because systemd is not running
+# (a chroot or a container).
+set -e
+
+PACKAGE_NAME="ucksmp"
+MODULE_NAME="uck"
+
+# $1 = configure | trigger-in | trigger-out | ...
+# $2 = the package being configured (set by dpkg for binary packages).
+[ "$1" = "configure" ] || exit 0
+PKG="${2:-}"
+
+# When this script is invoked for the whole source package (no $2), do both
+# halves; when it is invoked per binary package, do only that half.
+do_dkms=0
+do_tools=0
+case "$PKG" in
+    ucksmp-dkms)  do_dkms=1 ;;
+    ucksmp-tools) do_tools=1 ;;
+    "")           do_dkms=1; do_tools=1 ;;
+esac
+
+if [ "$do_dkms" = 1 ]; then
+    if ! command -v dkms >/dev/null 2>&1; then
+        echo "ucksmp: dkms not found; skipping module registration" >&2
+    else
+        # The DKMS source tree this package just unpacked, as
+        # /usr/src/<pkg>-<version>.  Version comes from the directory name so
+        # it cannot drift from debian/changelog.
+        for d in /usr/src/ucksmp-*/; do
+            [ -d "$d" ] || continue
+            ver=$(basename "$d")
+            ver="${ver#ucksmp-}"
+            dkms add -m "$PACKAGE_NAME" -v "$ver" --force || true
+            dkms build -m "$PACKAGE_NAME" -v "$ver" --force || true
+            dkms install -m "$PACKAGE_NAME" -v "$ver" --force || true
+        done
+
+        # Load it now if it built.  A machine with no matching headers simply
+        # gets the module on the next boot via DKMS's own hook.
+        if modprobe "$MODULE_NAME" 2>/dev/null; then
+            echo "ucksmp: loaded $MODULE_NAME for $(uname -r)"
+        else
+            echo "ucksmp: $MODULE_NAME not loaded (no module for $(uname -r)?)" >&2
+        fi
+    fi
+fi
+
+if [ "$do_tools" = 1 ]; then
+    # Units for the tools package.  deb-systemd-helper is idempotent and safe
+    # in a chroot, which is where a plain systemctl would fail.
+    if command -v deb-systemd-helper >/dev/null 2>&1; then
+        for u in uckd.service uck-execd.service uck-netd.service; do
+            deb-systemd-helper enable "$u" >/dev/null 2>&1 || true
+        done
+    fi
+
+    if command -v systemctl >/dev/null 2>&1 &&
+       [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        # Start the daemons; a cluster of one is legal, so a failure here is a
+        # warning rather than an error.
+        systemctl restart uckd.service >/dev/null 2>&1 || true
+        systemctl restart uck-execd.service >/dev/null 2>&1 || true
+        systemctl restart uck-netd.service >/dev/null 2>&1 || true
+    fi
+fi
+
+exit 0

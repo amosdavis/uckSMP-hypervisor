@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uck_audit.c - Structured audit logging for UCK security events
  *

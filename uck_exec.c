@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uck_exec.c - Distributed execution engine for UCK
  *

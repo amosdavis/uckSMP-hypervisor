@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uck_quorum.c - Majority quorum for split-brain prevention
  *

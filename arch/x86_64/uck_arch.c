@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * arch/x86_64/uck_arch.c - x86_64 HAL implementation for UCK
  */

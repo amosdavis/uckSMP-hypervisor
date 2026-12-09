@@ -1,0 +1,161 @@
+.TH UCKD 8 "2026" "ucksmp" "UCK SMP Hypervisor"
+.SH NAME
+uckd \- UCK SMP Hypervisor cluster daemon
+.SH SYNOPSIS
+.B uckd
+[\fIOPTIONS\fR]
+.SH DESCRIPTION
+.B uckd
+configures the
+.BR uck (4)
+kernel module through ioctls on
+.IR /dev/uck :
+it sets the local node identity, registers the remote peers, and creates or
+joins the shared memory regions the cluster will use.  It then keeps
+.IR /dev/uck
+open for the lifetime of the process, which is what makes the configured node
+identity observable to
+.BR uckctl (8)
+and to
+.IR /proc/uck .
+.PP
+.B uckd
+has no configuration file of its own: every setting is a flag.  Under systemd
+the flags come from
+.IR /etc/default/uckd
+and the unit at
+.IR /lib/systemd/system/uckd.service
+passes
+.BR \-f ,
+so its output lands in the journal.
+.SH OPTIONS
+.TP
+.BR \-n ", " \-\-node\-id " " \fIN\fR
+Local node ID.  Must be less than
+.B UCK_MAX_NODES
+(16) and unique within the cluster.
+.TP
+.BR \-i ", " \-\-ip " " \fIADDR\fR
+Local IP address in dotted-quad form, stored in the module in network byte
+order.  Use the address the peers actually dial, not 127.0.0.1.
+.TP
+.BR \-p ", " \-\-port " " \fIPORT\fR
+Local UCK port.  Defaults to 9999, which is also the port the kernel module's
+own listener binds.
+.TP
+.BR \-r ", " \-\-remote " " \fIID:IP:PORT\fR
+Register a remote peer.  Repeatable.  At least one
+.B \-\-remote
+is required; the daemon exits 1 without it.
+.TP
+.BR \-c ", " \-\-create\-region " " \fIID:SIZE\fR
+Create a shared region of
+.I SIZE
+bytes owned by the local node.  Region IDs must be below
+.B UCK_MAX_REGIONS
+(64).
+.TP
+.BR \-j ", " \-\-join\-region " " \fIID:SIZE:OWNER\fR
+Join a shared region already created by
+.IR OWNER .
+.TP
+.B \-d, \-\-daemon
+Detach with
+.BR daemon (3)
+after configuration, which redirects stdout and stderr to
+.IR /dev/null .
+.TP
+.BR \-f ", " \-\-foreground
+Stay in the foreground and never call
+.BR daemon (3).
+This is what
+.BR uckd.service (5)
+uses, so that "configuration complete" and every later message reach the
+journal instead of
+.IR /dev/null .
+.B \-f
+wins over a
+.B \-\-daemon
+in the same command line, because
+.BR getopt_long (3)
+processes options in order and
+.B \-f
+is expanded first on the unit's
+.BR ExecStart .
+.TP
+.BR \-v ", " \-\-version
+Print the version and exit.  The string comes from the
+.B UCK_VERSION
+macro, which the build derives from the repository's
+.BR VERSION
+file; a build without it reports
+.BR unknown .
+.TP
+.BR \-h ", " \-\-help
+Print usage and exit.
+.SH SIGNALS
+.TP
+.B SIGTERM , SIGINT
+Set a flag that the main loop observes, then issue
+.B UCK_IOC_NODE_LEAVE
+for a graceful departure: the kernel evacuates any tracked SMP processes to a
+live peer and notifies every peer with
+.BR UCK_MSG_NODE_LEAVE
+so they can invalidate this node's pages.  The descriptor is then closed and
+the daemon exits 0.  The signal is delivered through
+.BR sigsuspend ,
+so the first signal breaks the wait and a second one still terminates the
+process if graceful leave wedges.
+.SH EXAMPLES
+Node 1, region owner:
+.PP
+.RS
+.nf
+uckd \-\-node\-id 1 \-\-ip 10.4.4.100 \-\-port 9999 \\
+     \-\-remote 2:10.4.4.101:9999 \\
+     \-\-create\-region 1:67108864
+.RE
+.PP
+Node 2, region joiner:
+.PP
+.RS
+.nf
+uckd \-\-node\-id 2 \-\-ip 10.4.4.101 \-\-port 9999 \\
+     \-\-remote 1:10.4.4.100:9999 \\
+     \-\-join\-region 1:67108864:1
+.RE
+.SH FILES
+.TP
+.I /dev/uck
+Character device of the
+.BR uck (4)
+module.  Mode 0666, but the admin ioctls
+.BR SET_NODE ,
+.BR ADD_NODE ,
+.B NODE_LEAVE
+and
+.B FORCE_NODE_STATE
+are capability-gated (CAP_SYS_ADMIN).
+.TP
+.I /run/uck
+Created 0700 by
+.B uckd
+at startup; holds the migration state files that
+.BR uck_restore (8)
+reads.
+.TP
+.I /etc/default/uckd
+EnvironmentFile consumed by
+.BR uckd.service (5).
+.TP
+.IR /proc/uck/nodes ,
+.IR /proc/uck/jobs ,
+.IR /proc/uck/status
+Module state, readable once the module is loaded.
+.SH SEE ALSO
+.BR uckctl (8),
+.BR uck_smp (1),
+.BR uck_run (1),
+.BR uck_execd (8),
+.BR uck_netd (8),
+.BR uck (4)

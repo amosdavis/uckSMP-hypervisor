@@ -1,0 +1,129 @@
+.TH UCKCTL 8 "2026" "ucksmp" "UCK SMP Hypervisor"
+.SH NAME
+uckctl \- UCK SMP Hypervisor cluster control tool
+.SH SYNOPSIS
+.B uckctl
+\fIcommand\fR [\fIargs\fR]
+.SH DESCRIPTION
+.B uckctl
+is the administrative CLI for a UCK SMP cluster.  Some subcommands talk to the
+kernel module directly through ioctls on
+.IR /dev/uck ;
+others read the module's
+.IR /proc/uck /
+entries.  Every subcommand needs the
+.BR uck (4)
+module loaded.
+.SH COMMANDS
+.TP
+.B status
+Aggregate cluster summary from
+.BR UCK_IOC_GET_CLUSTER :
+node count, total and free memory, total CPUs, and the number of running
+tasks.
+.TP
+.B nodes
+Print
+.I /proc/uck/nodes
+verbatim: one line per node with its state, address and resource figures.
+.TP
+.B jobs
+Print
+.I /proc/uck/jobs
+verbatim: job ID, node, state, exit code and command for every job slot in
+use.
+.TP
+.TP
+.B stats [\fIentry\fR...]
+Page, latency, error and migration counters.  With no argument it prints
+.IR pages ,
+.IR latency ,
+.IR errors
+and
+.IR migrations
+in that order.  With arguments it prints the named
+.IR /proc/uck/ \fIentry
+file instead, so it doubles as a passthrough for the rest of the tree
+(for example
+.BR "uckctl stats config" ,
+.BR "uckctl stats cpuinfo" ,
+.BR "uckctl stats audit" ).
+The full set is
+.IR nodes ,
+.IR cpuinfo ,
+.IR meminfo ,
+.IR status ,
+.IR jobs ,
+.IR latency ,
+.IR pages ,
+.IR errors ,
+.IR migrations ,
+.IR config ,
+.IR audit ,
+.IR cgroup
+and
+.IR futex .
+A missing entry is reported on stderr and the remaining ones still print; the
+exit status is non-zero if any entry failed.
+.TP
+.BR exec " " \fIcommand\fR...
+Submit
+.I command
+to the cluster with
+.BR UCK_IOC_REMOTE_EXEC ,
+targeting node 0 (the least loaded node).  The remaining arguments are joined
+with single spaces into one command line, which the kernel later runs through
+.BR sh (1)
+\-\c
+.BR \-c ,
+so quoting matters.
+.TP
+.BR migrate " " \fIPID " " \fINODE\fR
+Ask the module to migrate process
+.I PID
+to node
+.IR NODE
+with
+.BR UCK_IOC_MIGRATE_PROC .
+Only the checkpoint of an x86\-64 process is implemented, so a migrated
+process must have originated on an x86\-64 node.
+.TP
+.BR version ,
+.BR \-\-version ,
+.B \-v
+Print the version and exit.
+.SH NOTES
+The module exports thirteen
+.IR /proc/uck /
+entries but only
+.IR nodes ,
+.IR jobs
+and (since
+.BR stats )
+.IR pages ,
+.IR latency ,
+.IR errors
+and
+.IR migrations
+have a dedicated subcommand.  Use
+.B stats \fIentry\fR
+for the rest.
+.SH EXIT STATUS
+0 on success, 1 on any failure including a missing
+.IR /dev/uck
+or an unreadable
+.IR /proc/uck
+entry.
+.SH EXAMPLES
+.nf
+uckctl status
+uckctl stats
+uckctl stats config
+uckctl exec "stress \-\-cpu 2 \-\-timeout 30"
+uckctl migrate 4242 2
+.fi
+.SH SEE ALSO
+.BR uckd (8),
+.BR uck_smp (1),
+.BR uck_run (1),
+.BR uck (4)

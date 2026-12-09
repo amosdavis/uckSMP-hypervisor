@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 /*
  * arch/uck_arch.h - Hardware Abstraction Layer for UCK
  *

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * arch/riscv/uck_arch.c - RISC-V HAL implementation for UCK
  *

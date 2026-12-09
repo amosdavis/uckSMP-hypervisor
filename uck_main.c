@@ -28,7 +28,7 @@
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("uck");
 MODULE_DESCRIPTION("UCK: Unified Compute Kernel");
-MODULE_VERSION("0.2");
+MODULE_VERSION(UCK_VERSION);
 
 static dev_t uck_devno;
 static struct cdev uck_cdev;
@@ -125,8 +125,52 @@ static char *uck_devnode(struct device *dev, umode_t *mode)
 
 /* ---- Page fault handler ---- */
 
+/*
+ * How long a faulting thread may wait for another thread to finish
+ * transitioning the same page (UCK_PAGE_IN_TRANSIT).
+ *
+ * 2000 ms matches the synchronous invalidation ACK timeout in
+ * uck_net_invalidate_on_node() (uck_net.c) — the same class of bounded
+ * round trip to a peer: both wait for one remote node to answer, and
+ * both use the module's 2 s budget. It is shorter than the 5 s
+ * page-fetch timeout in uck_net_fetch_page() because the page we are
+ * waiting on is already in flight rather than starting a new fetch.
+ */
+#define UCK_FAULT_WAIT_MS 2000
+
 static void uck_invalidate_remote_copies(struct uck_region *region,
 					  pgoff_t page_index);
+
+/*
+ * Wait for `entry` to leave UCK_PAGE_IN_TRANSIT.
+ *
+ * Bounded, interruptible and shutdown-aware, so the fault path cannot
+ * block forever: an owner that never wakes us (partitioned peer, lost
+ * ACK, or module unload) costs UCK_FAULT_WAIT_MS instead of the thread.
+ *
+ * Returns 0 on a real state change, -ETIMEDOUT if the deadline passed,
+ * and -EINTR if a signal arrived or the module is going away.
+ */
+static int uck_wait_in_transit(struct uck_page_entry *entry)
+{
+	long left;
+
+	/*
+	 * wait_event_interruptible_timeout() sleeps in TASK_INTERRUPTIBLE,
+	 * so a pending signal breaks the wait, and shutting_down is part of
+	 * the predicate so uck_exit() never hangs on a fault.
+	 */
+	left = wait_event_interruptible_timeout(entry->waitq,
+		uck_page_get_state(entry) != UCK_PAGE_IN_TRANSIT ||
+		READ_ONCE(uck_state.shutting_down),
+		msecs_to_jiffies(UCK_FAULT_WAIT_MS));
+
+	if (left == 0)
+		return -ETIMEDOUT;
+	if (left < 0)
+		return -EINTR;
+	return 0;
+}
 
 static vm_fault_t uck_fault(struct vm_fault *vmf)
 {
@@ -179,10 +223,32 @@ static vm_fault_t uck_fault(struct vm_fault *vmf)
 
 	/* If another thread is currently fetching/transitioning, wait cleanly */
 	if (entry && uck_page_get_state(entry) == UCK_PAGE_IN_TRANSIT) {
+		int wret;
+
 		mutex_unlock(&region->lock);
-		wait_event(entry->waitq,
-			   uck_page_get_state(entry) != UCK_PAGE_IN_TRANSIT);
+		wret = uck_wait_in_transit(entry);
 		mutex_lock(&region->lock);
+
+		/*
+		 * The waiter timed out, was interrupted, or the module is
+		 * unloading. Do not fall through and serve a page that may
+		 * still be in flight: NOPAGE makes the fault retryable (the
+		 * page map is re-faulted), and a genuine signal gets SIGBUS
+		 * so the process is not spun on.
+		 */
+		if (wret) {
+			pr_warn_ratelimited("uck: fault wait on page %lu "
+					    "%s (region %llu)\n",
+					    page_index,
+					    wret == -ETIMEDOUT ? "timed out" :
+							      "interrupted",
+					    region->info.region_id);
+			atomic_long_inc(&uck_state.err_page_fault);
+			mutex_unlock(&region->lock);
+			return (wret == -ETIMEDOUT) ? VM_FAULT_NOPAGE :
+						      VM_FAULT_SIGBUS;
+		}
+
 		if (entry->page &&
 		    uck_page_get_state(entry) != UCK_PAGE_INVALID) {
 			if (is_write &&
@@ -293,7 +359,15 @@ static vm_fault_t uck_fault(struct vm_fault *vmf)
 
 	mutex_unlock(&region->lock);
 
-	/* Try batch prefetch first, fall back to single page */
+	/*
+	 * Try batch prefetch first, fall back to single page.
+	 *
+	 * uck_net_fetch_pages_batch() is the preferred path but only
+	 * succeeds on a full round trip; anything short of that (error, or
+	 * a partial fill) falls through to the single-page fetch, which has
+	 * its own 3-attempt retry with 100/200/400 ms backoff. See
+	 * uck_net_fetch_pages_batch() for why the batch is retried there.
+	 */
 	if (uck_rdma_available()) {
 		kaddr = kmap(page);
 		ret = uck_rdma_fetch_page(region, page_index, kaddr);
@@ -922,11 +996,24 @@ static int __init uck_init(void)
 	if (uck_subsys_enabled("heartbeat"))
 		uck_subsys_register(&uck_subsys_heartbeat);
 
-	/* Create /proc/uck and RPC workqueue */
+	/*
+	 * Create /proc/uck and the RPC workqueue.
+	 *
+	 * uck_sysinfo_init()'s result used to be discarded, so a failed
+	 * proc_mkdir("uck") left uck_state.proc_dir NULL and every later
+	 * proc_create() in the subsystems silently skipped — /proc/uck just
+	 * vanished with no error anywhere. It is fatal now: the audit ring,
+	 * cgroup table, futex table and job list are all only reachable
+	 * through that directory.
+	 */
 	ret = uck_net_init();
 	if (ret < 0)
 		goto err_net;
-	uck_sysinfo_init();
+	ret = uck_sysinfo_init();
+	if (ret < 0) {
+		pr_err("uck: failed to create /proc/uck (%d)\n", ret);
+		goto err_sysinfo;
+	}
 
 	/* Security hardening subsystems (always active for core safety) */
 	uck_audit_init();
@@ -979,9 +1066,23 @@ err_device:
 	class_destroy(uck_class);
 err_class:
 	cdev_del(&uck_cdev);
-err_cdev:
 	unregister_chrdev_region(uck_devno, 1);
 	return ret;
+
+/*
+ * Unwind what uck_net_init() and uck_sysinfo_init() set up.
+ *
+ * Note the ordering: the cdev and its chardev region go first here (as
+ * above), because a partially-initialised module that still exposes
+ * /dev/uck would let a concurrent open reach uck_state internals that
+ * were never built. uck_subsys_exit() is deliberately not called on
+ * this path — only some subsystems are registered at this point and
+ * uck_exit() owns the full teardown.
+ */
+err_sysinfo:
+	uck_sysinfo_exit();
+	uck_net_exit();
+	goto err_net;
 }
 
 static void __exit uck_exit(void)
@@ -1005,6 +1106,19 @@ static void __exit uck_exit(void)
 	uck_loadbal_stop();
 	uck_heartbeat_stop();
 	uck_net_stop();
+
+	/*
+	 * Stop accepting ioctls/mmaps before the internals they touch go
+	 * away. cdev_del() only stops *new* opens; a file already open still
+	 * points at uck_fops, and uck_fops.owner = THIS_MODULE keeps the
+	 * module refcount up until every fd closes — which is why the module
+	 * can be mid-teardown while an ioctl is in flight. Draining the cdev
+	 * first makes that window explicit, and with uck_fops.unlocked_ioctl
+	 * gone the only entry points left are the mmap'd fault handlers,
+	 * which bail out on uck_state.shutting_down.
+	 */
+	cdev_del(&uck_cdev);
+
 	uck_cleanup_regions();
 	uck_net_exit();
 	uck_sysinfo_exit();
@@ -1012,7 +1126,6 @@ static void __exit uck_exit(void)
 
 	device_destroy(uck_class, uck_devno);
 	class_destroy(uck_class);
-	cdev_del(&uck_cdev);
 	unregister_chrdev_region(uck_devno, 1);
 
 	pr_info("uck: module unloaded\n");

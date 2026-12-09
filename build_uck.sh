@@ -20,9 +20,15 @@ echo "===================================="
 echo "Building UCK kernel module"
 echo "===================================="
 
-# Copy sources to staging area
+# Copy sources to staging area.  VERSION is included because Kbuild reads it to
+# set -D'UCK_VERSION=...' for uck.ko; without it the module still builds (the
+# Kbuild wildcard test falls back to "unknown") but reports the wrong version.
 mkdir -p /root/dsm_src
-cp "${UCK_DIR}"/uck*.c "${UCK_DIR}"/uck*.h "${UCK_DIR}"/Kbuild "${UCK_DIR}"/Makefile /root/dsm_src/
+cp "${UCK_DIR}"/uck*.c "${UCK_DIR}"/uck*.h "${UCK_DIR}"/Kbuild "${UCK_DIR}"/Makefile \
+   "${UCK_DIR}"/VERSION /root/dsm_src/
+# Redundant now that .gitattributes pins eol=lf for *.c/*.h/Makefile/Kbuild: the
+# checkout no longer rewrites these to CRLF.  Kept as a no-op safety net for
+# clones made before .gitattributes existed.
 sed -i 's/\r//' /root/dsm_src/*
 
 # --- Build in node1's chroot ---
@@ -42,20 +48,23 @@ echo "Building against kernel: ${KVER}"
 
 chroot ${NODE1_MNT} bash -c "cd /root/dsm && make KDIR=/lib/modules/${KVER}/build"
 
+# The full tool set, taken from the Makefile so this staging area cannot drift
+# from `make install` again.
+TOOLS="$(chroot ${NODE1_MNT} bash -c "cd /root/dsm && make -s print-tools")"
+echo "Tools to install: ${TOOLS}"
+
 # Install on node1
 mkdir -p ${NODE1_MNT}/lib/modules/${KVER}/extra
 cp ${NODE1_MNT}/root/dsm/uck.ko ${NODE1_MNT}/lib/modules/${KVER}/extra/
-cp ${NODE1_MNT}/root/dsm/uckd ${NODE1_MNT}/usr/sbin/
-cp ${NODE1_MNT}/root/dsm/uck_test ${NODE1_MNT}/usr/sbin/
-cp ${NODE1_MNT}/root/dsm/uckctl ${NODE1_MNT}/usr/sbin/
-cp ${NODE1_MNT}/root/dsm/uck_restore ${NODE1_MNT}/usr/sbin/
+for tool in ${TOOLS}; do
+    cp ${NODE1_MNT}/root/dsm/${tool} ${NODE1_MNT}/usr/sbin/
+done
 
 # Save copies for node2
 cp ${NODE1_MNT}/root/dsm/uck.ko /tmp/uck.ko
-cp ${NODE1_MNT}/root/dsm/uckd /tmp/uckd
-cp ${NODE1_MNT}/root/dsm/uck_test /tmp/uck_test
-cp ${NODE1_MNT}/root/dsm/uckctl /tmp/uckctl
-cp ${NODE1_MNT}/root/dsm/uck_restore /tmp/uck_restore
+for tool in ${TOOLS}; do
+    cp ${NODE1_MNT}/root/dsm/${tool} /tmp/${tool}
+done
 
 echo "=== Node1: UCK installed ==="
 umount ${NODE1_MNT}/proc ${NODE1_MNT}/sys ${NODE1_MNT}/dev 2>/dev/null || true
@@ -68,15 +77,17 @@ mount -o loop ${MOSIX_DIR}/node2.img ${NODE2_MNT}
 KVER2=$(ls ${NODE2_MNT}/lib/modules/ | head -1)
 mkdir -p ${NODE2_MNT}/lib/modules/${KVER2}/extra
 cp /tmp/uck.ko ${NODE2_MNT}/lib/modules/${KVER2}/extra/
-cp /tmp/uckd ${NODE2_MNT}/usr/sbin/
-cp /tmp/uck_test ${NODE2_MNT}/usr/sbin/
-cp /tmp/uckctl ${NODE2_MNT}/usr/sbin/
-cp /tmp/uck_restore ${NODE2_MNT}/usr/sbin/
+for tool in ${TOOLS}; do
+    cp /tmp/${tool} ${NODE2_MNT}/usr/sbin/
+done
 
 echo "=== Node2: UCK installed ==="
 umount ${NODE2_MNT}
 
-rm -f /tmp/uck.ko /tmp/uckd /tmp/uck_test /tmp/uckctl /tmp/uck_restore
+rm -f /tmp/uck.ko
+for tool in ${TOOLS}; do
+    rm -f /tmp/${tool}
+done
 
 echo ""
 echo "============================================"

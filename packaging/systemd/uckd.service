@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: GPL-2.0
+# uckd.service - UCK SMP Hypervisor cluster daemon
+#
+# Configures uck.ko through ioctls on /dev/uck (local node identity, remote
+# peers, shared regions) and then blocks holding the descriptor open, so the
+# configured node stays observable for the lifetime of the service.
+#
+# uckd has no configuration file — flags only — so the command line comes from
+# /etc/default/uckd, which is shipped by ucksmp-tools and preserved across
+# upgrades as a conffile.  See uckd.defaults for the variable shapes.
+#
+# Install (the .deb does this for you):
+#   install -m 644 uckd.service /lib/systemd/system/uckd.service
+#   install -m 644 uckd.defaults /etc/default/uckd
+#   systemctl daemon-reload && systemctl enable --now uckd.service
+#
+# Site-specific overrides go in /etc/systemd/system/uckd.service.d/override.conf
+# rather than in this file, so a package upgrade does not clobber them.
+
+[Unit]
+Description=UCK SMP Hypervisor cluster daemon (uckd)
+Documentation=man:uckd(8) man:uck_smp(1) man:uck(4)
+# uck.ko must be loaded before uckd can issue its ioctls.  DKMS builds the
+# module and postinst tries to load it, but on a first install against a
+# kernel with no matching headers the module may not be present yet, so
+# order after the module loader rather than requiring it.
+After=network-online.target systemd-modules-load.service
+Wants=network-online.target
+# uckd only configures the module; uck-execd and uck-netd consume the
+# configuration and may start in parallel.
+#
+# A cluster of one is legal: uckd still sets the local node identity, and the
+# heartbeat/quorum code degrades gracefully when no peer answers.
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/uckd
+# -f is what keeps the journal working.  uckd calls daemon(0,0) only when
+# --daemon is given, which redirects stdout and stderr to /dev/null and would
+# swallow every "local node set" / "configuration complete" line.  -f beats a
+# stray --daemon in UCKD_EXTRA because getopt_long processes options in order
+# and -f is expanded first here.
+#
+# ${UCKD_NODE_ID}, ${UCKD_IP} and ${UCKD_PORT} are required; leaving any of
+# them unset makes uckd fail its argument validation and the unit enters
+# failed, which is the desired outcome for a misconfigured node.
+ExecStart=/usr/sbin/uckd -f --node-id ${UCKD_NODE_ID} --ip ${UCKD_IP} \
+	  --port ${UCKD_PORT} ${UCKD_EXTRA}
+
+# Graceful shutdown: SIGTERM makes uckd issue UCK_IOC_NODE_LEAVE, which
+# evacuates tracked SMP processes to a live peer and notifies every peer so it
+# can invalidate this node's pages.  That involves a migration round trip and a
+# 200 ms ACK wait inside the module, so give it room before SIGKILL.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5s
+
+# CAP_SYS_ADMIN is required for UCK_IOC_SET_NODE, UCK_IOC_ADD_NODE and
+# UCK_IOC_NODE_LEAVE (the module gates them on capable()).  Root is the
+# smallest privilege set that works today: the device is mode 0666, but the
+# admin ioctls are not.
+User=root
+Group=root
+
+# Hardening.  uckd writes nothing of its own; it reads /dev/uck and creates
+# /run/uck (which PrivateTmp would hide, hence PrivateTmp=no here).
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=no
+NoNewPrivileges=no
+
+[Install]
+WantedBy=multi-user.target

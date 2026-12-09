@@ -1,0 +1,26 @@
+# Single source of truth for the UCK SMP Hypervisor version.
+#
+# The last non-blank, non-comment line below is the version.  Every consumer
+# strips comments and takes that line, so a header can grow here without
+# breaking the build:
+#
+#   Makefile        VERSION := $(shell sed ... | grep -v '^$$' | tail -n 1)
+#   Kbuild          $(shell cat VERSION | tr -d ' \t\r\n')
+#   debian/rules    VERSION := $(shell cat VERSION | tr -d ' \t\r\n')
+#   scripts/build-deb.sh   tr -d ' \t\r\n' < VERSION
+#   .github/workflows/ci.yml   tr -d ' \t\r\n' < VERSION
+#
+# Everything derives from that one line: MODULE_VERSION (via -DUCK_VERSION and
+# the generated uck_version.h), the DKMS source-tree directory and
+# PACKAGE_VERSION, both Debian packages, scripts/build-deb.sh and CHANGELOG.
+#
+# Consumers:
+#   Makefile        -> UCK_VERSION / DKMS_SRC  (kernel + userspace -D flags)
+#   Kbuild          -> -DUCK_VERSION for uck.ko
+#   debian/rules    -> ${DKMS_SRC}, `dh_dkms -V`, and the DKMS tree
+#   scripts/build-deb.sh, .github/workflows/*.yml
+#
+# Format: MAJOR.MINOR.PATCH, no leading "v". Bump it and nothing else needs
+# to change.
+
+0.2.0

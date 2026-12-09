@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uck_smp.c - Run a program with UCK SMP distribution
  *

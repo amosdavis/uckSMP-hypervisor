@@ -5,6 +5,7 @@
  *   uckctl status       Show cluster status (nodes, CPUs, memory)
  *   uckctl migrate PID NODE   Migrate process PID to NODE
  *   uckctl nodes        Show per-node details
+ *   uckctl stats        Show pages/latency/errors/migrations counters
  */
 
 #include <stdio.h>
@@ -15,6 +16,15 @@
 #include <sys/ioctl.h>
 
 #include "uck.h"
+
+/*
+ * Version string.  A VERSION file at the repo root is the single source of
+ * truth; the build passes it in as -DUCK_VERSION="X.Y.Z".  Fall back so the
+ * tool still compiles and links when the macro is not defined.
+ */
+#ifndef UCK_VERSION
+#define UCK_VERSION "unknown"
+#endif
 
 static int open_uck(void)
 {
@@ -91,14 +101,21 @@ static int cmd_migrate(int argc, char *argv[])
 	return 0;
 }
 
-static int cmd_nodes(void)
+/*
+ * Dump one /proc/uck/<name> file verbatim.  Shared by every subcommand that
+ * is a thin passthrough, so a missing/empty entry gives the same error text
+ * whichever one is used.
+ */
+static int cat_proc(const char *name)
 {
+	char path[128];
 	FILE *f;
 	char buf[1024];
 
-	f = fopen("/proc/uck/nodes", "r");
+	snprintf(path, sizeof(path), "/proc/uck/%s", name);
+	f = fopen(path, "r");
 	if (!f) {
-		perror("open /proc/uck/nodes");
+		perror(path);
 		fprintf(stderr, "Is the uck kernel module loaded?\n");
 		return 1;
 	}
@@ -110,23 +127,48 @@ static int cmd_nodes(void)
 	return 0;
 }
 
+static int cmd_nodes(void)
+{
+	return cat_proc("nodes");
+}
+
 static int cmd_jobs(void)
 {
-	FILE *f;
-	char buf[1024];
+	return cat_proc("jobs");
+}
 
-	f = fopen("/proc/uck/jobs", "r");
-	if (!f) {
-		perror("open /proc/uck/jobs");
-		fprintf(stderr, "Is the uck kernel module loaded?\n");
-		return 1;
+/*
+ * uckctl stats - the four operational /proc/uck views in one screen.
+ *
+ * The module exports 13 entries under /proc/uck but only nodes and jobs were
+ * reachable from the CLI; pages/latency/errors/migrations are what an
+ * operator actually watches, so they get a dedicated subcommand instead of a
+ * generic passthrough.  Each section is read independently and a missing one
+ * is reported rather than aborting the rest.
+ */
+static int cmd_stats(int argc, char *argv[])
+{
+	const char *entries[] = { "pages", "latency", "errors", "migrations" };
+	size_t i;
+	int rc = 0;
+
+	if (argc > 2) {
+		for (i = 2; i < (size_t)argc; i++) {
+			int r = cat_proc(argv[i]);
+			if (r)
+				rc = r;
+		}
+		return rc;
 	}
 
-	while (fgets(buf, sizeof(buf), f))
-		fputs(buf, stdout);
-
-	fclose(f);
-	return 0;
+	for (i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
+		int r = cat_proc(entries[i]);
+		if (i + 1 < sizeof(entries) / sizeof(entries[0]))
+			putchar('\n');
+		if (r)
+			rc = r;
+	}
+	return rc;
 }
 
 static int cmd_exec(int argc, char *argv[])
@@ -176,8 +218,15 @@ static void usage(void)
 		"  status                Show cluster summary\n"
 		"  nodes                 Show per-node details\n"
 		"  jobs                  Show cluster jobs\n"
+		"  stats [entry...]      Page/error/migration counters\n"
+		"                        (entries: pages latency errors\n"
+		"                         migrations config; default all)\n"
 		"  exec <command...>     Execute command on cluster\n"
-		"  migrate <pid> <node>  Migrate process to node\n");
+		"  migrate <pid> <node>  Migrate process to node\n"
+		"  version               Print version\n"
+		"\n"
+		"Any other /proc/uck entry is readable with:\n"
+		"  uckctl stats <name>   e.g. uckctl stats config cpuinfo\n");
 }
 
 int main(int argc, char *argv[])
@@ -193,11 +242,19 @@ int main(int argc, char *argv[])
 		return cmd_nodes();
 	else if (strcmp(argv[1], "jobs") == 0)
 		return cmd_jobs();
+	else if (strcmp(argv[1], "stats") == 0)
+		return cmd_stats(argc, argv);
 	else if (strcmp(argv[1], "exec") == 0)
 		return cmd_exec(argc, argv);
 	else if (strcmp(argv[1], "migrate") == 0)
 		return cmd_migrate(argc, argv);
-	else {
+	else if (strcmp(argv[1], "version") == 0 ||
+		 strcmp(argv[1], "--version") == 0 ||
+		 strcmp(argv[1], "-v") == 0) {
+		printf("uckctl %s (UCK %s, protocol v%d)\n",
+		       UCK_VERSION, UCK_VERSION, UCK_PROTOCOL_VERSION);
+		return 0;
+	} else {
 		fprintf(stderr, "Unknown command: %s\n", argv[1]);
 		usage();
 		return 1;

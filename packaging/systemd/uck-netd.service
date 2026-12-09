@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-2.0
+# uck-netd.service - UCK authenticated networking proxy daemon
+#
+# Terminates peer authentication (an HMAC-SHA256 handshake over a shared
+# pre-shared key) and wire encryption in userspace, then relays plaintext UCK
+# frames to the kernel module's listener.  This keeps the crypto out of the
+# kernel TCB: unauthenticated peers are dropped before any ioctl is reached.
+#
+# Install (the .deb does this for you):
+#   install -m 644 uck-netd.service /lib/systemd/system/
+#   install -m 644 uck-netd.defaults /etc/default/uck-netd
+#   systemctl daemon-reload && systemctl enable --now uck-netd.service
+#
+# Site-specific overrides go in /etc/systemd/system/uck-netd.service.d/.
+
+[Unit]
+Description=UCK SMP Hypervisor authenticated proxy daemon (uck_netd)
+Documentation=man:uck_smp(1) man:uckd(8) man:uck(4)
+# The kernel listener must exist before the proxy can forward to it, and uckd
+# is what configures that listener, so order after it.  Not BindsTo: the proxy
+# is useful for accepting peer connections even while uckd is restarting.
+After=network-online.target uckd.service systemd-modules-load.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/uck-netd
+# Unlike uckd there is no --foreground flag: uck_netd only calls daemon(0,0)
+# when --daemon is passed, so simply omitting --daemon keeps stdout and stderr
+# on the descriptors systemd handed us.  Do not add --daemon here or the
+# "listening on port" line is lost.
+ExecStart=/usr/sbin/uck_netd --listen ${UCK_NETD_LISTEN} \
+	  --backend ${UCK_NETD_BACKEND} --psk ${UCK_NETD_PSK}
+# SIGTERM clears the running flag (uck_netd.c:sighandler); the poll loop then
+# closes every proxy connection and the listen socket before exiting.  32
+# connections is the cap, so this is quick.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5s
+
+# Binds a port (9998 by default, which is unprivileged, but a site may pick
+# 80/443), reads the PSK from the environment, and writes nothing of its own.
+User=root
+Group=root
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectKernelModules=no
+
+[Install]
+WantedBy=multi-user.target

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uck_ratelimit.c - Token bucket rate limiting for UCK
  *
