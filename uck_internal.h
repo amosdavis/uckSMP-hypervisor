@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 /*
  * uck_internal.h - Internal kernel-side data structures and function prototypes
  */
@@ -19,6 +20,7 @@
 #include "uck.h"
 #include "arch/uck_arch.h"
 #include "uck_subsys.h"
+#include "uck_version.h"
 
 /* vm_flags_set() added in kernel 6.3 */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
@@ -70,6 +72,12 @@ struct uck_page_entry {
 	u32 owner_node;               /* Which node owns this page */
 	bool write_mapped;            /* True if mapped writable (for coherence) */
 	wait_queue_head_t waitq;     /* waiters for IN_TRANSIT completion */
+	/*
+	 * Reference count. Initialised to 1 by uck_page_alloc_entry() and
+	 * handed to its caller as the RB tree's own reference; the tree's
+	 * entry stays alive as long as that reference is held. Dropped with
+	 * uck_page_entry_put(). See the invariant at the top of uck_page.c.
+	 */
 	struct kref refcount;        /* reference counting for UAF prevention */
 };
 
@@ -226,6 +234,7 @@ void uck_cleanup_regions(void);
 /* uck_page.c */
 struct uck_page_entry *uck_page_lookup(struct uck_region *region, pgoff_t index);
 struct uck_page_entry *uck_page_alloc_entry(struct uck_region *region, pgoff_t index);
+bool uck_page_entry_put(struct uck_page_entry *entry);
 void uck_page_free_all(struct uck_region *region);
 
 /* uck_net.c */

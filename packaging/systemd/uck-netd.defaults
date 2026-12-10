@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-2.0
+# /etc/default/uck-netd - configuration for uck-netd.service
+#
+# uck_netd is the authenticated proxy in front of the kernel's UCK listener: it
+# accepts UCKT connections (an HMAC-SHA256 handshake over a shared pre-shared
+# key), then relays the payload through an HMAC-SHA256 CTR stream cipher to the
+# local kernel socket.  Unauthenticated peers are dropped without the kernel
+# ever seeing them.
+#
+# NOTE ON THE NAME: the flag is --psk and the module parameter is
+# tls_enabled, but there is no TLS here — the wire format is
+# HMAC-authenticated and XOR-stream-encrypted, not a TLS session.  Read
+# "tls_enabled" as "the userspace proxy is in the path".
+#
+# This file is a conffile: dpkg preserves it across package upgrades.
+
+# Proxy listen port.  Peers connect here (default 9998; the BDD suite binds it).
+# Must not collide with UCKD_PORT, which is the kernel's own listener.
+UCK_NETD_LISTEN=9998
+
+# Kernel listener target as HOST:PORT.  Default 127.0.0.1:9999 — the kernel
+# module's socket on this node.
+UCK_NETD_BACKEND=127.0.0.1:9999
+
+# Pre-shared key for the handshake and the stream cipher.  Must match on every
+# node.  It should also match the module's cluster_secret parameter (whose
+# default is the same string) so heartbeat HMACs and proxy handshakes agree —
+# change both together, or heartbeats will be rejected as unauthenticated.
+UCK_NETD_PSK=uck-default-secret-change-me

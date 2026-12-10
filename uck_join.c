@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uck_join.c - Dynamic node join/leave protocol
  *

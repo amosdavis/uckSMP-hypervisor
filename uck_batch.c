@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uck_batch.c - Batch page transfer (multiple pages per TCP round trip)
  *

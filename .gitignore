@@ -1,15 +1,26 @@
-# Kernel module build artifacts
+# Kernel module build artifacts.
+#
+# The module-side rules are anchored with a leading '/' on purpose.  An
+# unanchored `*.mod` matched `tests/go.mod` as well as the kernel's generated
+# `uck.mod`, which is the only reason `make clean` used to carry a
+# cp-go.mod / .go.mod.keep / mv-go.mod dance around kbuild.  Anchoring removes
+# the need for that dance; the `!tests/go.*` negations below are
+# belt-and-braces so the Go module files can never be swallowed again.
+/uck.mod
+/uck.mod.c
+/uck.mod.o
 *.o
 *.ko
-*.mod
-*.mod.c
-*.mod.o
 .*.cmd
 Module.symvers
 modules.order
 .tmp_versions/
 arch/*/*.o
 arch/*/.*.cmd
+
+# Go module files live under tests/ and are always tracked.
+!tests/go.mod
+!tests/go.sum
 
 # Compiled userspace binaries
 /uckd
@@ -29,5 +40,11 @@ debian/.debhelper/
 debian/debhelper-build-stamp
 debian/files
 debian/*.substvars
+debian/*.debhelper.log
 debian/ucksmp-dkms/
 debian/ucksmp-tools/
+
+# Editors and OS droppings
+*.swp
+*~
+.DS_Store

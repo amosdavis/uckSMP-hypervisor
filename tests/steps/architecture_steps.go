@@ -17,11 +17,11 @@ import (
 )
 
 type architectureContext struct {
-	halName      string
-	reducedDone  bool
-	koPath       string
-	addedNodes   []uint32
-	capturedIP   uint64
+	halName     string
+	reducedDone bool
+	koPath      string
+	addedNodes  []uint32
+	capturedIP  uint64
 }
 
 func initArchitectureSteps(ctx *godog.ScenarioContext) {

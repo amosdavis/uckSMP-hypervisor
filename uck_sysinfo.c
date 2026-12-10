@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uck_sysinfo.c - Procfs entries for cluster resource reporting
  *

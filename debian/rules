@@ -9,17 +9,22 @@ override_dh_auto_build:
 	$(MAKE) tools
 
 override_dh_auto_install:
-	# DKMS source tree
-	install -d debian/ucksmp-dkms/usr/src/ucksmp-0.1.0
+	# DKMS source tree.  The directory name must match PACKAGE_VERSION in
+	# dkms.conf (and the version in debian/changelog), which is why both come
+	# from $(VERSION) rather than a literal.  dkms.conf is a template with
+	# @VERSION@ in it, so it is substituted at build time instead of shipping
+	# a second copy of the number that can go stale.
+	install -d debian/ucksmp-dkms/usr/src/ucksmp-$(VERSION)
 	cp uck_main.c uck_region.c uck_page.c uck_net.c uck_heartbeat.c \
 	   uck_sysinfo.c uck_proc.c uck_migrate.c uck_load.c uck_exec.c \
 	   uck_hyper.c uck_batch.c uck_futex.c uck_cgroup.c uck_rdma.c \
 	   uck_join.c uck_audit.c uck_ratelimit.c uck_quorum.c uck_memctl.c \
-	   uck_subsys.c uck_subsys.h uck.h uck_internal.h Kbuild Makefile \
-	   debian/ucksmp-dkms/usr/src/ucksmp-0.1.0/
-	cp -r arch debian/ucksmp-dkms/usr/src/ucksmp-0.1.0/
-	install -m 644 debian/dkms.conf \
-	   debian/ucksmp-dkms/usr/src/ucksmp-0.1.0/dkms.conf
+	   uck_subsys.c uck_subsys.h uck.h uck_internal.h uck_version.h \
+	   VERSION Kbuild Makefile \
+	   debian/ucksmp-dkms/usr/src/ucksmp-$(VERSION)/
+	cp -r arch debian/ucksmp-dkms/usr/src/ucksmp-$(VERSION)/
+	sed -e 's/@VERSION@/$(VERSION)/g' debian/dkms.conf.in > \
+	   debian/ucksmp-dkms/usr/src/ucksmp-$(VERSION)/dkms.conf
 	# Userspace tools
 	install -d debian/ucksmp-tools/usr/sbin
 	install -m 755 uckd debian/ucksmp-tools/usr/sbin/uckd
@@ -30,9 +35,57 @@ override_dh_auto_install:
 	install -m 755 uck_restore debian/ucksmp-tools/usr/sbin/uck_restore
 	install -m 755 uck_execd debian/ucksmp-tools/usr/sbin/uck_execd
 	install -m 755 uck_netd debian/ucksmp-tools/usr/sbin/uck_netd
+	# systemd units — plain .service files, no templates
+	install -d debian/ucksmp-tools/lib/systemd/system
+	install -m 644 packaging/systemd/uckd.service \
+	   debian/ucksmp-tools/lib/systemd/system/uckd.service
+	install -m 644 packaging/systemd/uck-execd.service \
+	   debian/ucksmp-tools/lib/systemd/system/uck-execd.service
+	install -m 644 packaging/systemd/uck-netd.service \
+	   debian/ucksmp-tools/lib/systemd/system/uck-netd.service
+	# Environment files for the units.  They live under /etc, so dpkg
+	# records them as conffiles automatically and an upgrade will not
+	# clobber a site's node IDs.
+	install -d debian/ucksmp-tools/etc/default
+	install -m 644 packaging/systemd/uckd.defaults \
+	   debian/ucksmp-tools/etc/default/uckd
+	install -m 644 packaging/systemd/uck-netd.defaults \
+	   debian/ucksmp-tools/etc/default/uck-netd
+	# Conffile list.  Debian only asks the "is this a conffile" question for
+	# files dh_install knows about, and an explicit list is also what makes
+	# the intent legible in the .deb.
+	printf '%s\n' \
+	  /etc/default/uckd \
+	  /etc/default/uck-netd \
+	  >> debian/ucksmp-tools.substvars
+	# Man pages.  uck_execd and uck_netd have no page of their own; they
+	# are documented in uck_smp(1) alongside the other helper programs.
+	# Compressed with dh_compress later, so install them uncompressed.
+	install -d debian/ucksmp-tools/usr/share/man/man1
+	install -d debian/ucksmp-tools/usr/share/man/man4
+	install -d debian/ucksmp-tools/usr/share/man/man8
+	install -m 644 man/uck_smp.1 \
+	   debian/ucksmp-tools/usr/share/man/man1/uck_smp.1
+	install -m 644 man/uck.4 \
+	   debian/ucksmp-tools/usr/share/man/man4/uck.4
+	install -m 644 man/uckd.8 \
+	   debian/ucksmp-tools/usr/share/man/man8/uckd.8
+	install -m 644 man/uckctl.8 \
+	   debian/ucksmp-tools/usr/share/man/man8/uckctl.8
 
 override_dh_auto_clean:
 	rm -f uckd uck_test uckctl uck_restore uck_run uck_smp uck_execd uck_netd
 
 override_dh_dkms:
-	dh_dkms -pucksmp-dkms -V 0.1.0
+	dh_dkms -pucksmp-dkms -V $(VERSION)
+
+# Version single source of truth: the VERSION file at the repository root.
+# Kept as a separate variable so the two uses below cannot drift, and so a
+# future bump touches one file.  Strips comments and blank lines exactly like
+# the top-level Makefile does — VERSION carries a 28-line explanatory header,
+# so a bare `tr -d` would swallow it into the version string.
+VERSION := $(shell sed -e 's/#.*//' -e 's/[ \t\r]*$$//' $(CURDIR)/VERSION 2>/dev/null \
+             | grep -v '^$$' | tail -n 1)
+ifeq ($(VERSION),)
+VERSION := 0.0.0
+endif

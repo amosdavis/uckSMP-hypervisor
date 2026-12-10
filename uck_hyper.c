@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uck_hyper.c - UCK Hypervisor Layer: Transparent SMP across nodes
  *

@@ -1,0 +1,76 @@
+# .clang-format - UCK SMP Hypervisor
+#
+# Deliberately a *conservative* config.  The C sources are hand-formatted in the
+# Linux kernel style: tabs for indentation, ~80-column wrapping (longest line
+# per file is 67..91 columns), kernel's own continuation rules.  Neither the
+# default `LLVM` style nor the stock `kernel` style reproduces that, so a
+# `clang-format -i` run would rewrite essentially every line of all 33 files -
+# a ~10k-line diff for a purely cosmetic change.
+#
+# What this config pins down instead: the conventions that are actually true
+# here and that a formatter would otherwise get wrong.  Run it in check mode:
+#
+#   clang-format --dry-run --Werror $(git ls-files '*.c' '*.h')
+#
+# and promote a file to `-i` only once its diff has been read.  `SortIncludes`
+# is off on purpose: the kernel orders includes by hand, and several files
+# depend on that ordering for their compat shims (uck_internal.h, uck_main.c).
+#
+# All values below are long-stable clang-format options (14+).
+
+---
+Language: Cpp
+
+# Mozilla is the closest stable base to the kernel: tab indent at 8 columns,
+# Linux brace breaking, 80-column limit.
+BasedOnStyle: Mozilla
+Standard: c11
+PointerBindsToType: true        # `char *p`, not `char* p`
+DerivePointerAlignment: false
+SpaceAfterCStyleCast: false
+SpaceAfterTemplateKeyword: false
+
+IndentWidth: 8                  # kernel: 8-column tabs
+UseTab: ForIndentation          # tabs for indent, spaces for alignment
+TabWidth: 8
+ContinuationIndentWidth: 8
+IndentCaseLabels: false
+IndentGotoLabels: false
+IndentPPDirectives: None
+BreakBeforeBraces: Linux
+ColumnLimit: 80
+MaxEmptyLinesToKeep: 1
+KeepEmptyLinesAtTheStartOfBlocks: false
+
+# Kernel-ish function/call layout.
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: false
+AllowShortLoopsOnASingleLine: false
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+BreakBeforeBinaryOperators: None
+PenaltyBreakAssignment: 20
+PenaltyReturn: 4
+PenaltyExcessCharacter: 120
+
+# Comments and includes.
+ReflowComments: false           # the file-header blocks are hand-wrapped
+SortIncludes: false             # kernel orders includes by hand
+IncludeBlocks: Preserve
+FixNamespaceComments: true
+
+# Whitespace.
+SpaceAfterNot: true
+SpaceBeforeParens: ControlStatements
+SpaceBeforeAssignmentOperators: true
+SpaceBeforeRangeBasedForLoopColon: true
+SpacesInParentheses: false
+SpacesInSquareBrackets: false
+SpacesInCStyleCastParentheses: false
+SpacesInContainerLiterals: false
+
+# Macros: keep the module_param / MODULE_PARM_DESC / compat-shim tables
+# readable by not re-wrapping them.
+AlignEscapedNewlines: DontAlign
+AlignTrailingComments: true
+...

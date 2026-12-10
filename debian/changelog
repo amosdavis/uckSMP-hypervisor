@@ -1,3 +1,20 @@
+ucksmp (0.2.0-1) stable; urgency=low
+
+  * Version single source of truth: the VERSION file at the repository root now
+    drives MODULE_VERSION, the userspace tools, the DKMS source-tree directory,
+    debian/rules and both packages.  Previously uck_main.c said 0.2 while
+    debian/changelog, debian/dkms.conf, scripts/build-deb.sh and debian/rules
+    all said 0.1.0, so `modinfo uck` and `dpkg -l` disagreed.
+  * Add the GPL-2.0 license text (LICENSE) and an SPDX tag on every .c/.h.
+  * Add uck_version.h; uck_internal.h includes it so UCK_VERSION is always
+    defined, with an "unknown" fallback for builds that bypass make.
+  * Make `make install` / `make uninstall` and scripts/build-deb.sh share one
+    tool list: the package was installing five of the eight tools.
+  * Add .gitattributes pinning eol=lf, plus .editorconfig and .clang-format.
+  * Add `make help`, `make version`, `make print-tools` and `make distclean`.
+
+ -- Amos Davis <amosdavis@users.noreply.github.com>  Tue, 24 Feb 2026 09:00:00 +0000
+
 ucksmp (0.1.0-1) stable; urgency=low
 
   * Initial release.

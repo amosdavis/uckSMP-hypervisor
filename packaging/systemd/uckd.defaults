@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-2.0
+# /etc/default/uckd - configuration for uckd.service
+#
+# uckd takes flags only (there is no configuration file of its own), so every
+# option is expressed here and expanded onto the ExecStart line by systemd.
+# UCKD_NODE_ID, UCKD_IP and UCKD_PORT are required — leaving one unset makes
+# uckd fail its argument validation and the unit enter failed state, which is
+# the right outcome for a node that has not been told who it is.
+#
+# Two nodes, from the README "Configuring Nodes" section:
+#
+#   node 1 (10.4.4.100)                node 2 (10.4.4.101)
+#   ----------------                   -----------------
+#   UCKD_NODE_ID=1                     UCKD_NODE_ID=2
+#   UCKD_IP=10.4.4.100                 UCKD_IP=10.4.4.101
+#   UCKD_PORT=9999                     UCKD_PORT=9999
+#   UCKD_EXTRA=--remote \              UCKD_EXTRA=--remote \
+#     2:10.4.4.101:9999 \                1:10.4.4.100:9999 \
+#     --create-region 1:67108864 \       --join-region 1:67108864:1
+#
+# Format is systemd EnvironmentFile syntax: KEY=VALUE, one per line.  No shell
+# quoting beyond what systemd understands, and no variable expansion inside
+# values.  '#' starts a comment.
+#
+# This file is a conffile: dpkg preserves it across package upgrades and asks
+# before replacing it.
+
+# Local node ID.  Must be < UCK_MAX_NODES (16) and unique in the cluster.
+UCKD_NODE_ID=1
+
+# Local address other nodes will dial, in dotted-quad form.  Use the address
+# the peers actually reach, not 127.0.0.1 — it is stored in the module in
+# network byte order and advertised in heartbeats.
+UCKD_IP=10.4.4.100
+
+# Local UCK port.  This is the port the kernel module's own listener binds
+# (default 9999).  uck_netd's proxy listens on UCK_NETD_LISTEN (default 9998)
+# and forwards here, so the two must not collide.
+UCKD_PORT=9999
+
+# Anything else uckd should be given: --remote (repeatable), --create-region,
+# --join-region.  Kept as one string so the unit's ExecStart can expand it.
+# Do NOT put --daemon or -f here — the unit passes -f itself, and a --daemon
+# would send the journal output to /dev/null.
+UCKD_EXTRA=
+
+# Examples, uncomment and edit:
+#UCKD_EXTRA=--remote 2:10.4.4.101:9999 --create-region 1:67108864
+#UCKD_EXTRA=--remote 1:10.4.4.100:9999 --join-region 1:67108864:1

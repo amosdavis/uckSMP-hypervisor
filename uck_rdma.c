@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uck_rdma.c - RDMA transport option for low-latency page fetch
  *

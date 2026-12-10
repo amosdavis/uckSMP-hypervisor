@@ -32,11 +32,19 @@ jobs:
       - name: Determine version
         id: version
         run: |
+          # VERSION at the repository root is the single source of truth.  A
+          # tag still wins (so v1.2.3 tags keep working), otherwise the file
+          # decides; the old hardcoded 0.1.0 fallback is gone.  Strip comments
+          # and blank lines exactly like the top-level Makefile does: VERSION
+          # carries an explanatory header, and `tr -d` would fold all of it
+          # into the version string.
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION="0.1.0-$(echo ${GITHUB_SHA} | cut -c1-7)"
+            VERSION="$(sed -e 's/#.*//' -e 's/[ \t\r]*$//' VERSION \
+                      | grep -v '^$' | tail -n 1)"
           fi
+          [ -n "${VERSION}" ] || { echo "could not read a version from VERSION" >&2; exit 1; }
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Building version: ${VERSION}"
 
@@ -51,6 +59,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: deb-packages
+          if-no-files-found: error
           path: build-deb/*.deb
 
   deploy-apt:

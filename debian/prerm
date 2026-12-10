@@ -1,0 +1,58 @@
+#!/bin/sh
+# prerm - UCK SMP Hypervisor package maintainer script
+#
+# Runs before the package's files are removed.  Two jobs:
+#
+#   1. ucksmp-dkms: unregister the DKMS module so /var/lib/dkms does not keep
+#      a stale source tree around, and so a later `dkms status` is honest.
+#
+#   2. ucksmp-tools: stop the daemons while the binaries are still on disk,
+#      so systemd does not try to restart a unit whose ExecStart has already
+#      gone away.
+#
+# Best-effort throughout: removing a package should not fail because the module
+# was never built.
+set -e
+
+PACKAGE_NAME="ucksmp"
+
+# $1 = remove | upgrade | deconfigure | failed-upgrade | abort-* ...
+# $2 = the package being removed, when dpkg supplies it.
+case "$1" in
+    remove|upgrade|deconfigure|failed-upgrade) ;;
+    *) exit 0 ;;
+esac
+PKG="${2:-}"
+
+do_dkms=0
+do_tools=0
+case "$PKG" in
+    ucksmp-dkms)  do_dkms=1 ;;
+    ucksmp-tools) do_tools=1 ;;
+    "")           do_dkms=1; do_tools=1 ;;
+esac
+
+if [ "$do_dkms" = 1 ] && command -v dkms >/dev/null 2>&1; then
+    # The tree is still on disk at prerm time, so the version can be read
+    # from its name rather than hardcoded.
+    for d in /usr/src/ucksmp-*; do
+        [ -d "$d" ] || continue
+        ver=$(basename "$d" | sed 's/^ucksmp-//')
+        # --all removes every kernel variant; || true because the module may
+        # never have been built.
+        dkms remove -m "$PACKAGE_NAME" -v "$ver" --all || true
+    done
+fi
+
+if [ "$do_tools" = 1 ]; then
+    if command -v systemctl >/dev/null 2>&1 &&
+       [ -d /run/systemd/system ]; then
+        # Stop in dependency order: the proxy forwards to the kernel
+        # listener, the exec daemon polls it.
+        systemctl stop uck-netd.service >/dev/null 2>&1 || true
+        systemctl stop uck-execd.service >/dev/null 2>&1 || true
+        systemctl stop uckd.service >/dev/null 2>&1 || true
+    fi
+fi
+
+exit 0
