@@ -84,7 +84,7 @@ override_dh_dkms:
 # future bump touches one file.  Strips comments and blank lines exactly like
 # the top-level Makefile does — VERSION carries a 28-line explanatory header,
 # so a bare `tr -d` would swallow it into the version string.
-VERSION := $(shell sed -e 's/#.*//' -e 's/[ \t\r]*$$/' $(CURDIR)/VERSION 2>/dev/null \
+VERSION := $(shell sed -e 's/#.*//' -e 's/[ \t\r]*$$//' $(CURDIR)/VERSION 2>/dev/null \
              | grep -v '^$$' | tail -n 1)
 ifeq ($(VERSION),)
 VERSION := 0.0.0

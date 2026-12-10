@@ -20,7 +20,7 @@ else
     # Strip comments and blank lines exactly like the top-level Makefile does —
     # VERSION carries a 28-line explanatory header, so a bare `tr -d` would
     # swallow it into the version string.
-    VERSION="$(sed -e 's/#.*//' -e 's/[ \t\r]*$/' "${SRCDIR}/VERSION" \
+    VERSION="$(sed -e 's/#.*//' -e 's/[ \t\r]*$//' "${SRCDIR}/VERSION" \
                | grep -v '^$' | tail -n 1)"
 fi
 [ -n "${VERSION}" ] || { echo "empty version" >&2; exit 1; }

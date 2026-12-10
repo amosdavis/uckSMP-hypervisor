@@ -139,3 +139,35 @@ Conventions (CONTRIBUTING.md, "Go"): `gofmt` clean, `go vet` clean, prefer
 `helpers.ParseProcCounter`/`ParseProcString` over hand-rolled parsing and
 **check the return values** — six places still discard a `fmt.Sscanf` result
 so a parse failure silently yields 0.
+
+---
+
+## 6. Ways CI fails
+
+The design rules for `.github/workflows/`. Each one cost a red, or worse a
+green, run on PR #2; a change that brings one back should not merge.
+
+* **C1. A build step that builds nothing passes.** `help` was the first rule in
+  the Makefile, so a bare `make` printed usage and exited 0. `build-tools`
+  went green with no binaries, `upload-artifact` only warned, and
+  `run-bdd-live` failed later with `install: cannot stat 'uckd'`. Guard: the
+  Makefile sets `.DEFAULT_GOAL := all`, CI names its target (`make tools`,
+  `make all`), and every upload sets `if-no-files-found: error`.
+* **C2. A copy of the VERSION pipeline is mistyped and the error is
+  swallowed.** The shell form ends `'s/[ \t\r]*$//'`; in make every `$`
+  doubles, giving `$$//`. Copying the make form into a shell and halving
+  `$$//` to `$/` drops a slash: sed stops with `unterminated 's' command`,
+  but the pipeline's status is `tail`'s and make's copies send stderr to
+  `/dev/null`, so the result is an empty version, not an error. That empty
+  version reached `build-deb.sh` and broke `build-packages`; in `Kbuild`
+  it would have built `uck.ko` with `MODULE_VERSION("")`. Guard: each
+  consumer refuses an empty version (`Kbuild` falls back to `unknown`), and
+  `VERSION`'s header shows the shell form.
+* **C3. `tr -d` over VERSION.** It folds the explanatory header into the
+  version string. `deploy-apt.yml` did this, and it only runs on `main`, so
+  PR CI could not catch it. Guard: both workflows use the same pipeline as
+  `build-deb.sh`.
+* **C4. A job that only runs on `main` or on a tag is untested by PR CI.**
+  `deploy-apt.yml` and `publish-release` run after merge. Guard: a change to
+  either is checked by reading it against C1-C3, and its first run after
+  merge is watched.

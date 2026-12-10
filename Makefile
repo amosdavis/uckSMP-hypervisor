@@ -57,6 +57,11 @@ CFLAGS += $(UCK_VERSION)
 # tools instead of leaving a stale binary behind.
 VERSION_HEADER := uck_version.h
 
+# `make` builds the module and the tools, as the header above, `make help`,
+# README.md and docs/testing.md all say.  help is the first rule in this file,
+# so without this line a bare `make` printed usage, built nothing and exited 0.
+.DEFAULT_GOAL := all
+
 .PHONY: all clean distclean install uninstall tools test version print-tools help \
         uckd uck_execd uck_netd uck_test uckctl uck_restore uck_run uck_smp
 

@@ -24,13 +24,16 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      # Name the target.  A bare `make` once printed usage (help was the first
+      # rule), built nothing and still passed; only run-bdd-live noticed.
       - name: Build userspace tools
-        run: make
+        run: make tools
 
       - name: Upload userspace tools
         uses: actions/upload-artifact@v4
         with:
           name: ucksmp-tools-amd64
+          if-no-files-found: error
           path: |
             uckd
             uckctl
@@ -101,6 +104,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ucksmp-module-linux-${{ matrix.kernel }}
+          if-no-files-found: error
           path: uck.ko
 
   run-bdd-live:
@@ -113,6 +117,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.21'
+          cache-dependency-path: tests/go.sum
 
       - name: Install kernel headers and runtime tools
         run: |
@@ -122,7 +127,7 @@ jobs:
             util-linux iproute2 procps
 
       - name: Build kernel module and userspace tools
-        run: make
+        run: make all
 
       - name: Install userspace tools and load uck.ko
         run: |
@@ -181,9 +186,12 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION="$(sed -e 's/#.*//' -e 's/[ \t\r]*$/' VERSION \
+            VERSION="$(sed -e 's/#.*//' -e 's/[ \t\r]*$//' VERSION \
                       | grep -v '^$' | tail -n 1)"
           fi
+          # The pipeline's exit status is tail's, so a broken sed leaves an
+          # empty version here instead of failing; stop it at this step.
+          [ -n "${VERSION}" ] || { echo "could not read a version from VERSION" >&2; exit 1; }
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Build and verify .deb packages
@@ -197,6 +205,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ucksmp-debs
+          if-no-files-found: error
           path: build-deb/*.deb
 
   publish-release:

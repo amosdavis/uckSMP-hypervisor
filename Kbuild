@@ -24,10 +24,14 @@ UCK_VERSION_FILE := $(srcdir)/VERSION
 ifneq ($(wildcard $(UCK_VERSION_FILE)),)
 # Strip comments and blank lines, then take the last one, exactly as the
 # top-level Makefile does.  See the note in VERSION.
-UCK_MODULE_VERSION := $(shell sed -e 's/#.*//' -e 's/[ \t\r]*$$/' $(UCK_VERSION_FILE) 2>/dev/null \
+UCK_MODULE_VERSION := $(shell sed -e 's/#.*//' -e 's/[ \t\r]*$$//' $(UCK_VERSION_FILE) 2>/dev/null \
                            | grep -v '^$$' | tail -n 1)
 endif
-UCK_MODULE_VERSION ?= unknown
+# `?=` would not do here: a sed that prints nothing still defines the
+# variable, as the empty string, and MODULE_VERSION would be "".
+ifeq ($(UCK_MODULE_VERSION),)
+UCK_MODULE_VERSION := unknown
+endif
 
 ccflags-y += -D'UCK_VERSION="$(UCK_MODULE_VERSION)"'
 
