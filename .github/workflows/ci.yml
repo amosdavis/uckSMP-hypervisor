@@ -174,11 +174,15 @@ jobs:
         run: |
           # VERSION at the repository root is the single source of truth.  A
           # tag still wins (so v1.2.3 tags keep working), otherwise the file
-          # decides; the old hardcoded 0.1.0 fallback is gone.
+          # decides; the old hardcoded 0.1.0 fallback is gone.  Strip comments
+          # and blank lines exactly like the top-level Makefile does — VERSION
+          # carries a 28-line explanatory header, so a bare `tr -d` would
+          # swallow it into the version string.
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION="$(tr -d ' \t\r\n' < VERSION)"
+            VERSION="$(sed -e 's/#.*//' -e 's/[ \t\r]*$/' VERSION \
+                      | grep -v '^$' | tail -n 1)"
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 

@@ -58,7 +58,7 @@ make -C /lib/modules/6.1.0-amd64/build M=$PWD modules
 `VERSION` at the repo root is the **single source of truth**. The Makefile
 reads it, generates `uck_version.h`, and passes `-D'UCK_VERSION="X.Y.Z"'` to
 both the kernel module and the eight userspace tools. `debian/rules`,
-`debian/dkms.conf` and `scripts/build-deb.sh` read the same file. **Do not
+`debian/dkms.conf.in` and `scripts/build-deb.sh` read the same file. **Do not
 hand-edit a version number anywhere else** — if you find a second copy, that is
 a bug worth fixing in the same PR.
 
@@ -89,8 +89,9 @@ Environment variables the suite understands:
 | `UCK_SUBPROC_MODE` | runs the test binary as a fault-isolating child (`mmap`, `read`, `overcommit`, `concurrent_read`, `seq_read`, `rand_read`, `sleep_mt`); set, the parent suite skips itself (`tests/steps/steps_test.go:22`, `:136`) |
 | `UCK_SUBPROC_REGION` / `UCK_SUBPROC_SIZE` / `UCK_SUBPROC_THREADS` | parameters for that child |
 
-Per-tag targets exist (`make test-security`, `make test-concurrency`, …, see
-`tests/Makefile`). See [docs/testing.md](docs/testing.md) for what the 46
+Per-tag targets exist (`make -C tests test-security`,
+`make -C tests test-concurrency`, …, see `tests/Makefile`). See
+[docs/testing.md](docs/testing.md) for what the 46
 scenarios cover and, more usefully, what they do **not**.
 
 **A green run can mean "nothing ran".** The suite has env-gated tests that
@@ -123,7 +124,7 @@ The C sources are hand-formatted in the **Linux kernel style**:
 `.clang-format` exists but is deliberately **conservative**: neither LLVM nor
 the stock kernel style reproduces this tree's formatting, so a `clang-format -i`
 would rewrite ~10k lines for a cosmetic change. Run it in **check mode**
-(pre-commit and CI do); do not run `-i` across the tree casually.
+(`clang-format --dry-run -Werror`); do not run `-i` across the tree casually.
 
 ### The lock order is load-bearing
 
@@ -149,12 +150,13 @@ is a named shim in `uck_internal.h` (`uck_vm_flags_set`, `uck_class_create`,
 an inline `#if` at the call site, so the next kernel bump touches one line.
 
 CI builds 6.1 (bookworm), 6.6 (trixie) and sid
-(`.github/workflows/ci.yml:53-64`), so a change that only compiles on your
+(`.github/workflows/ci.yml:66-78`), so a change that only compiles on your
 kernel will be caught.
 
 ### Go (the BDD suite)
 
-* `gofmt` clean — CI and pre-commit both check it.
+* `gofmt` clean — CI's `test-bdd` job builds and vets the suite; run
+  `gofmt -l tests` before pushing (there is no pre-commit hook yet).
 * `go vet ./...` clean.
 * godog steps: prefer `helpers.ParseProcCounter`/`ParseProcString` over
   hand-rolled parsing, and **check the return values** — six places in the tree
@@ -192,8 +194,10 @@ cite `file:line` rather than a count.
   behaviour change are two commits.
 * **A PR body that says what and why**, and — for anything touching the fault
   path, the wire protocol or the lock order — *how to verify it*, because CI is
-  the only compiler most of us have.
-* The PR template asks the questions; fill them in rather than deleting them.
+  the only compiler most of us have. The `What and why` / `Verification` /
+  `How to verify behaviour` headings below are the template — fill them in
+  rather than deleting them. (A `.github/PULL_REQUEST_TEMPLATE.md` is a known
+  gap; until one exists, GitHub pre-fills nothing.)
 
 ### What CI will check for you
 

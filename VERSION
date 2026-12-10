@@ -5,10 +5,14 @@
 # breaking the build:
 #
 #   Makefile        VERSION := $(shell sed ... | grep -v '^$$' | tail -n 1)
-#   Kbuild          $(shell cat VERSION | tr -d ' \t\r\n')
-#   debian/rules    VERSION := $(shell cat VERSION | tr -d ' \t\r\n')
-#   scripts/build-deb.sh   tr -d ' \t\r\n' < VERSION
-#   .github/workflows/ci.yml   tr -d ' \t\r\n' < VERSION
+#   Kbuild          UCK_MODULE_VERSION := $(shell sed ... | grep -v '^$$' | tail -n 1)
+#   debian/rules    VERSION := $(shell sed ... | grep -v '^$$' | tail -n 1)
+#   scripts/build-deb.sh   sed ... | grep -v '^$' | tail -n 1
+#   .github/workflows/ci.yml   sed ... | grep -v '^$' | tail -n 1
+#
+# (The sed pipeline is `sed -e 's/#.*//' -e 's/[ \t\r]*$$/' | grep -v '^$$'
+# | tail -n 1`; a bare `tr -d ' \t\r\n'` would swallow this header into the
+# version string, which is why every consumer uses the same pipeline.)
 #
 # Everything derives from that one line: MODULE_VERSION (via -DUCK_VERSION and
 # the generated uck_version.h), the DKMS source-tree directory and
