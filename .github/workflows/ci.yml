@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build userspace tools
-        run: make tools
+        run: make
 
       - name: Upload userspace tools
         uses: actions/upload-artifact@v4
