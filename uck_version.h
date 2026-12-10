@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0
+/* SPDX-License-Identifier: GPL-2.0 */
 /*
  * uck_version.h - Build-time version macro for the UCK SMP Hypervisor.
  *

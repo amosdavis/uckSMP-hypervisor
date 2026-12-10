@@ -970,7 +970,7 @@ static int __init uck_init(void)
 	if (IS_ERR(uck_class)) {
 		ret = PTR_ERR(uck_class);
 		pr_err("uck: failed to create class\n");
-		goto err_class;
+		goto err_device;
 	}
 	uck_class->devnode = uck_devnode;
 
@@ -1061,29 +1061,30 @@ static int __init uck_init(void)
 
 	return 0;
 
-err_net:
-	device_destroy(uck_class, uck_devno);
-err_device:
-	class_destroy(uck_class);
-err_class:
-	cdev_del(&uck_cdev);
-	unregister_chrdev_region(uck_devno, 1);
-	return ret;
-
 /*
- * Unwind what uck_net_init() and uck_sysinfo_init() set up.
+ * Unwind what the init path set up, in reverse order.  The labels run
+ * newest-first: err_sysinfo undoes uck_net_init()/uck_sysinfo_init(),
+ * err_net undoes device_create(), err_device undoes class_create(), and
+ * err_cdev undoes cdev_add() + alloc_chrdev_region().
  *
- * Note the ordering: the cdev and its chardev region go first here (as
- * above), because a partially-initialised module that still exposes
- * /dev/uck would let a concurrent open reach uck_state internals that
- * were never built. uck_subsys_exit() is deliberately not called on
- * this path — only some subsystems are registered at this point and
- * uck_exit() owns the full teardown.
+ * The cdev and its chardev region go last here, because a partially-
+ * initialised module that still exposes /dev/uck would let a concurrent
+ * open reach uck_state internals that were never built.
+ * uck_subsys_exit() is deliberately not called on this path — only some
+ * subsystems are registered at this point and uck_exit() owns the full
+ * teardown.
  */
 err_sysinfo:
 	uck_sysinfo_exit();
 	uck_net_exit();
-	goto err_net;
+err_net:
+	device_destroy(uck_class, uck_devno);
+err_device:
+	class_destroy(uck_class);
+err_cdev:
+	cdev_del(&uck_cdev);
+	unregister_chrdev_region(uck_devno, 1);
+	return ret;
 }
 
 static void __exit uck_exit(void)
