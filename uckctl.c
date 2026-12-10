@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uckctl.c - UCK Cluster control tool
  *

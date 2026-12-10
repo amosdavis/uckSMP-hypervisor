@@ -18,13 +18,13 @@ import (
 )
 
 type schedulingContext struct {
-	addedNodes  []uint32
-	forkCounts  map[uint32]*atomic.Int32
-	cpuNodeA    uint32
-	cpuNodeB    uint32
-	migToLowMem atomic.Int32
+	addedNodes   []uint32
+	forkCounts   map[uint32]*atomic.Int32
+	cpuNodeA     uint32
+	cpuNodeB     uint32
+	migToLowMem  atomic.Int32
 	migToHighMem atomic.Int32
-	listeners   []net.Listener
+	listeners    []net.Listener
 }
 
 func initSchedulingSteps(ctx *godog.ScenarioContext) {

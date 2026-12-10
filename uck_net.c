@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uck_net.c - Network layer for UCK (TCP-based page transfer + migration)
  *

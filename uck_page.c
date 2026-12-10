@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * Refcounting invariant for struct uck_page_entry
  * ------------------------------------------------

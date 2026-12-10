@@ -14,16 +14,16 @@ import (
 )
 
 type reliabilityContext struct {
-	addedNodes   []uint32
-	childErr     error
-	degradedErr  error
-	epochBefore  uint32
-	authBefore   uint64
-	savedHB      string
-	hbNodeID     uint32
-	smpOut       string
-	smpErr       error
-	closedPort   uint16
+	addedNodes  []uint32
+	childErr    error
+	degradedErr error
+	epochBefore uint32
+	authBefore  uint64
+	savedHB     string
+	hbNodeID    uint32
+	smpOut      string
+	smpErr      error
+	closedPort  uint16
 }
 
 func initReliabilitySteps(ctx *godog.ScenarioContext) {

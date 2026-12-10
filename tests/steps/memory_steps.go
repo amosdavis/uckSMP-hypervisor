@@ -16,13 +16,13 @@ import (
 )
 
 type memoryContext struct {
-	device       *helpers.UCKDevice
-	cowMem       []byte
-	cowV2        []byte
-	numaAddr     uintptr
+	device        *helpers.UCKDevice
+	cowMem        []byte
+	cowV2         []byte
+	numaAddr      uintptr
 	overcommitErr error
-	addedNodes   []uint32
-	mockListener net.Listener
+	addedNodes    []uint32
+	mockListener  net.Listener
 	savedMaxPages string
 }
 
