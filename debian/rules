@@ -11,11 +11,7 @@ override_dh_auto_build:
 override_dh_auto_install:
 	# DKMS source tree
 	install -d debian/ucksmp-dkms/usr/src/ucksmp-0.1.0
-	cp uck_main.c uck_region.c uck_page.c uck_net.c uck_heartbeat.c \
-	   uck_sysinfo.c uck_proc.c uck_migrate.c uck_load.c uck_exec.c \
-	   uck_hyper.c uck_batch.c uck_futex.c uck_cgroup.c uck_rdma.c \
-	   uck_join.c \
-	   uck.h uck_internal.h Kbuild Makefile \
+	cp -r *.c *.h arch Kbuild Makefile \
 	   debian/ucksmp-dkms/usr/src/ucksmp-0.1.0/
 	install -m 644 debian/dkms.conf \
 	   debian/ucksmp-dkms/usr/src/ucksmp-0.1.0/dkms.conf
@@ -27,9 +23,24 @@ override_dh_auto_install:
 	install -m 755 uck_run debian/ucksmp-tools/usr/sbin/uck_run
 	install -m 755 uck_test debian/ucksmp-tools/usr/sbin/uck_test
 	install -m 755 uck_restore debian/ucksmp-tools/usr/sbin/uck_restore
+	install -m 755 uck_execd debian/ucksmp-tools/usr/sbin/uck_execd
+	# systemd units
+	install -d debian/ucksmp-tools/lib/systemd/system
+	install -m 644 debian/uckd.service \
+	   debian/ucksmp-tools/lib/systemd/system/uckd.service
+	install -m 644 debian/uck_execd.service \
+	   debian/ucksmp-tools/lib/systemd/system/uck_execd.service
+	# logrotate config
+	install -d debian/ucksmp-tools/etc/logrotate.d
+	install -m 644 debian/uckd.logrotate \
+	   debian/ucksmp-tools/etc/logrotate.d/uckd
+	# uckd config file
+	install -d debian/ucksmp-tools/etc
+	install -m 644 debian/uckd.conf \
+	   debian/ucksmp-tools/etc/uckd.conf
 
 override_dh_auto_clean:
-	rm -f uckd uck_test uckctl uck_restore uck_run uck_smp
+	rm -f uckd uck_test uckctl uck_restore uck_run uck_smp uck_execd
 
 override_dh_dkms:
 	dh_dkms -pucksmp-dkms -V 0.1.0

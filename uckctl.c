@@ -91,6 +91,34 @@ static int cmd_migrate(int argc, char *argv[])
 	return 0;
 }
 
+static int cmd_drain(int argc, char *argv[])
+{
+	int fd;
+	struct uck_node_info info;
+
+	if (argc < 3) {
+		fprintf(stderr, "Usage: uckctl drain <node_id>\n");
+		return 1;
+	}
+
+	memset(&info, 0, sizeof(info));
+	info.node_id = (unsigned)atoi(argv[2]);
+
+	fd = open_uck();
+	if (fd < 0)
+		return 1;
+
+	if (ioctl(fd, UCK_IOC_NODE_DRAIN, &info) < 0) {
+		perror("ioctl UCK_IOC_NODE_DRAIN");
+		close(fd);
+		return 1;
+	}
+
+	printf("Node %u drained successfully.\n", info.node_id);
+	close(fd);
+	return 0;
+}
+
 static int cmd_nodes(void)
 {
 	FILE *f;
@@ -177,7 +205,8 @@ static void usage(void)
 		"  nodes                 Show per-node details\n"
 		"  jobs                  Show cluster jobs\n"
 		"  exec <command...>     Execute command on cluster\n"
-		"  migrate <pid> <node>  Migrate process to node\n");
+		"  migrate <pid> <node>  Migrate process to node\n"
+	"  drain <node_id>       Drain a node (migrate pages/jobs off it)\n");
 }
 
 int main(int argc, char *argv[])

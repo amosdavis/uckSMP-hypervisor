@@ -19,6 +19,7 @@
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
+#include <sys/poll.h>
 #include <fcntl.h>
 #include <pwd.h>
 #include <grp.h>
@@ -28,6 +29,7 @@
 #include "uck.h"
 
 #define UCK_EXECD_MAX_JOBS 64
+#define UCK_EXECD_POLL_MS  100
 
 static volatile int running = 1;
 static int uck_fd = -1;
@@ -38,6 +40,7 @@ struct uck_job {
 	uid_t    uid;
 	gid_t    gid;
 	char     command[512];
+	char     workdir[256];
 	pid_t    pid;
 	int      active;
 };
@@ -77,17 +80,20 @@ static int drop_privileges(uid_t uid, gid_t gid)
 	if (uid == 0)
 		return 0;  /* Already root, no drop needed */
 
+	/* Set supplementary groups for the target user first */
+	if (initgroups(NULL, gid) < 0) {
+		/* Non-fatal: fall back to just the primary group */
+		syslog(LOG_WARNING,
+		       "uck_execd: initgroups failed: %s",
+		       strerror(errno));
+	}
+
 	if (setgid(gid) < 0) {
 		syslog(LOG_ERR, "uck_execd: setgid(%u) failed: %s",
 		       gid, strerror(errno));
 		return -1;
 	}
-	if (initgroups("nobody", gid) < 0) {
-		/* Non-fatal: supplementary groups */
-		syslog(LOG_WARNING,
-		       "uck_execd: initgroups failed: %s",
-		       strerror(errno));
-	}
+
 	if (setuid(uid) < 0) {
 		syslog(LOG_ERR, "uck_execd: setuid(%u) failed: %s",
 		       uid, strerror(errno));
@@ -112,9 +118,21 @@ static int execute_job(struct uck_job *job)
 		if (drop_privileges(job->uid, job->gid) < 0)
 			_exit(126);
 
-		/* Close all FDs except stdio */
+		/* Close the uck fd and all other FDs except stdio */
+		if (uck_fd >= 0)
+			close(uck_fd);
 		for (int fd = 3; fd < 1024; fd++)
 			close(fd);
+
+		/* Change to working directory if specified */
+		if (job->workdir[0] != '\0') {
+			if (chdir(job->workdir) < 0) {
+				syslog(LOG_ERR,
+				       "uck_execd: chdir(%s) failed: %s",
+				       job->workdir, strerror(errno));
+				_exit(126);
+			}
+		}
 
 		execl("/bin/sh", "sh", "-c", job->command, (char *)NULL);
 		syslog(LOG_ERR, "uck_execd: exec failed: %s",
@@ -127,6 +145,60 @@ static int execute_job(struct uck_job *job)
 	syslog(LOG_INFO,
 	       "uck_execd: started job %u (pid %d) as uid=%u gid=%u: %s",
 	       job->job_id, pid, job->uid, job->gid, job->command);
+	return 0;
+}
+
+static int dequeue_job(void)
+{
+	struct uck_exec_dequeue deq;
+
+	memset(&deq, 0, sizeof(deq));
+	if (ioctl(uck_fd, UCK_IOC_EXEC_DEQUEUE, &deq) < 0) {
+		if (errno == EINTR)
+			return 0;
+		syslog(LOG_ERR, "uck_execd: DEQUEUE ioctl failed: %s",
+		       strerror(errno));
+		return -1;
+	}
+
+	if (deq.job_id == 0)
+		return 0;  /* No pending job */
+
+	/* Find a free slot */
+	for (int i = 0; i < UCK_EXECD_MAX_JOBS; i++) {
+		if (!jobs[i].active && jobs[i].job_id == 0) {
+			jobs[i].job_id   = deq.job_id;
+			jobs[i].src_node = deq.src_node;
+			jobs[i].uid      = deq.uid;
+			jobs[i].gid      = deq.gid;
+			strncpy(jobs[i].command, deq.command,
+				sizeof(jobs[i].command) - 1);
+			jobs[i].command[sizeof(jobs[i].command) - 1] = '\0';
+			strncpy(jobs[i].workdir, deq.workdir,
+				sizeof(jobs[i].workdir) - 1);
+			jobs[i].workdir[sizeof(jobs[i].workdir) - 1] = '\0';
+			return execute_job(&jobs[i]);
+		}
+	}
+
+	syslog(LOG_ERR, "uck_execd: no free job slots for job %u",
+	       deq.job_id);
+	return -1;
+}
+
+static int report_done(uint32_t job_id, int exit_code)
+{
+	struct uck_exec_done done;
+
+	memset(&done, 0, sizeof(done));
+	done.job_id = job_id;
+	done.exit_code = exit_code;
+
+	if (ioctl(uck_fd, UCK_IOC_EXEC_DONE, &done) < 0) {
+		syslog(LOG_ERR, "uck_execd: DONE ioctl for job %u failed: %s",
+		       job_id, strerror(errno));
+		return -1;
+	}
 	return 0;
 }
 
@@ -157,18 +229,14 @@ int main(int argc, char *argv[])
 	syslog(LOG_INFO,
 	       "uck_execd: ready, polling for job requests");
 
-	/*
-	 * Main loop: poll /dev/uck for incoming job requests.
-	 * In a full implementation this would use an ioctl to
-	 * dequeue pending jobs from the kernel module.
-	 */
+	/* Main loop: dequeue and execute jobs */
 	while (running) {
-		/*
-		 * Placeholder: in production, this reads job requests
-		 * from the kernel module via blocking ioctl or read().
-		 * Each request contains job_id, uid, gid, command.
-		 */
-		usleep(100000);  /* 100ms poll interval */
+		if (dequeue_job() < 0)
+			break;
+
+		/* Poll with timeout so we can check `running` */
+		/* DEQUEUE already blocks internally; poll just throttles */
+		poll(NULL, 0, UCK_EXECD_POLL_MS);
 	}
 
 	syslog(LOG_INFO, "uck_execd: shutting down");
@@ -180,6 +248,7 @@ int main(int argc, char *argv[])
 			       "uck_execd: waiting for job %u (pid %d)",
 			       jobs[i].job_id, jobs[i].pid);
 			waitpid(jobs[i].pid, NULL, 0);
+			jobs[i].active = 0;
 		}
 	}
 

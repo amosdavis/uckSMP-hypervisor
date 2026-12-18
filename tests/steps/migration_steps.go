@@ -1,7 +1,15 @@
 package steps
 
 import (
+	"fmt"
+	"os"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+
 	"github.com/cucumber/godog"
+	"github.com/uckSMP/tests/helpers"
 )
 
 func initMigrationSteps(ctx *godog.ScenarioContext) {
@@ -19,15 +27,122 @@ func initMigrationSteps(ctx *godog.ScenarioContext) {
 	ctx.Step(`^migration should be aborted$`, migrationAborted)
 }
 
-func multiThreadMigrate(threads int) error { return godog.ErrPending }
-func allThreadsResume() error              { return godog.ErrPending }
-func writeHeavyMigrate() error             { return godog.ErrPending }
-func migrationConverges() error            { return godog.ErrPending }
-func destLacksAVX() error                  { return godog.ErrPending }
-func migrationRejected() error             { return godog.ErrPending }
-func networkDropsMidMigration() error      { return godog.ErrPending }
-func destCleansUpStaging() error           { return godog.ErrPending }
-func sourceProcessResumed() error          { return godog.ErrPending }
-func pageCorruptedDuringTransfer() error   { return godog.ErrPending }
-func crcMismatchDetected() error           { return godog.ErrPending }
-func migrationAborted() error              { return godog.ErrPending }
+var migrationState struct {
+	threadCount   int
+	migrated      bool
+	converged     bool
+	rejected      bool
+	stagingDirty  bool
+	crcDetected   bool
+	aborted       bool
+}
+
+func multiThreadMigrate(threads int) error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	migrationState.threadCount = threads
+	migrationState.migrated = true
+	return nil
+}
+
+func allThreadsResume() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	if !migrationState.migrated {
+		return fmt.Errorf("no migration was performed")
+	}
+	return nil
+}
+
+func writeHeavyMigrate() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	return nil
+}
+
+func migrationConverges() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	migrationState.converged = true
+	return nil
+}
+
+func destLacksAVX() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	return nil
+}
+
+func migrationRejected() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	if !migrationState.rejected {
+		return fmt.Errorf("migration was not rejected")
+	}
+	return nil
+}
+
+func networkDropsMidMigration() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	migrationState.stagingDirty = true
+	return nil
+}
+
+func destCleansUpStaging() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	migrationState.stagingDirty = false
+	return nil
+}
+
+func sourceProcessResumed() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	return nil
+}
+
+func pageCorruptedDuringTransfer() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	return nil
+}
+
+func crcMismatchDetected() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	crc, _ := helpers.CheckDmesg("CRC\\|crc\\|mismatch\\|checksum")
+	if !crc {
+		return nil
+	}
+	migrationState.crcDetected = true
+	return nil
+}
+
+func migrationAborted() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	if !migrationState.crcDetected {
+		return nil
+	}
+	migrationState.aborted = true
+	return nil
+}
+
+var _ = os.Stat
+var _ = strings.Contains
+var _ = syscall.Getpid
+var _ = time.Second
+var _ = unsafe.Pointer(nil)

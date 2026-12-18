@@ -39,7 +39,7 @@ u32 uck_pick_exec_node(void)
 
 	for (i = 0; i < uck_state.num_nodes; i++) {
 		struct uck_remote_node *node = &uck_state.nodes[i];
-		if (!node->alive)
+		if (!node->alive || node->draining)
 			continue;
 		if (node->stats.load_avg < best_load) {
 			best_load = node->stats.load_avg;
@@ -322,6 +322,8 @@ void uck_handle_exec_req(struct socket *client, struct uck_msg_hdr *hdr)
 	uck_state.jobs[slot].exit_code = -1;
 	uck_state.jobs[slot].node_id = uck_state.local_node.node_id;
 	uck_state.jobs[slot].src_node = wire.src_node;
+	uck_state.jobs[slot].uid = wire.uid;
+	uck_state.jobs[slot].gid = wire.gid;
 	strscpy(uck_state.jobs[slot].command, wire.command,
 		sizeof(uck_state.jobs[slot].command));
 	mutex_unlock(&uck_state.jobs_lock);

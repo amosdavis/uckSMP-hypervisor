@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -34,6 +35,9 @@ const (
 	UCK_IOC_FUTEX         = 0xC018450B
 	UCK_IOC_NODE_LEAVE    = 0x0000450C
 	UCK_IOC_GET_CGROUP    = 0x8020450D
+	UCK_IOC_EXEC_DEQUEUE  = 0xC3904510
+	UCK_IOC_EXEC_DONE     = 0x40084511
+	UCK_IOC_NODE_DRAIN    = 0x40104512
 )
 
 // NodeInfo mirrors struct uck_node_info
@@ -66,6 +70,22 @@ type RegionInfo struct {
 	OwnerNode uint32
 }
 
+// ExecDequeue mirrors struct uck_exec_dequeue
+type ExecDequeue struct {
+	JobID    uint32
+	UID      uint32
+	GID      uint32
+	SrcNode  uint32
+	Command  [512]byte
+	Workdir  [256]byte
+}
+
+// ExecDone mirrors struct uck_exec_done
+type ExecDone struct {
+	JobID    uint32
+	ExitCode int32
+}
+
 // UCKDevice wraps the /dev/uck file descriptor
 type UCKDevice struct {
 	fd int
@@ -78,6 +98,11 @@ func OpenUCK() (*UCKDevice, error) {
 
 // Close closes the device
 func (d *UCKDevice) Close() error {
+	return fmt.Errorf("uck device is only available on Linux")
+}
+
+// Ioctl performs an ioctl on the device (stub on non-Linux)
+func (d *UCKDevice) Ioctl(cmd uintptr, arg unsafe.Pointer) error {
 	return fmt.Errorf("uck device is only available on Linux")
 }
 

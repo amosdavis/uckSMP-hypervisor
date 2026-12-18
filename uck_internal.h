@@ -82,11 +82,12 @@ struct uck_remote_node {
 
 	/* Stats from heartbeat */
 	struct uck_node_stats stats;
-	unsigned long last_heartbeat; /* jiffies of last received heartbeat */
+	unsigned long last_heartbeat_received; /* jiffies of last received heartbeat */
 	bool alive;
 	u32 missed_heartbeats;       /* consecutive missed heartbeats */
 	u32 cpu_features;            /* CPU feature flags from remote */
 	bool suspect;                /* suspect state before dead */
+	bool draining;               /* node is being drained (evacuate pages, no new jobs) */
 
 	/* cgroup stats from this node */
 	struct uck_cgroup_stats cgroup_stats;
@@ -189,9 +190,21 @@ struct uck_state {
 
 	/* Graceful shutdown */
 	bool shutting_down;
+
+	/* Node drain: true when the local node is being drained */
+	bool draining;
 };
 
 extern struct uck_state uck_state;
+
+/* Optional transport encryption (defined in uck_net.c) */
+extern bool encrypt_traffic;
+
+/* TLS socket upgrade for ktls provider (defined in uck_net.c) */
+int uck_tls_setup_socket(struct socket *sock, bool is_server);
+
+/* Cluster secret for TLS key derivation (defined in uck_heartbeat.c) */
+extern char uck_cluster_secret[];
 
 /* uck_region.c */
 struct uck_region *uck_find_region(u64 region_id);
@@ -243,6 +256,15 @@ int uck_migrate_process(u32 pid, u32 dest_node);
 void uck_handle_migrate_request(struct socket *client, struct uck_msg_hdr *hdr);
 void uck_handle_proc_state(struct socket *client, struct uck_msg_hdr *hdr);
 
+/* Per-thread register state for multi-threaded migration */
+struct uck_thread_state {
+	__u32 tid;
+	__u64 ip, sp, flags;
+	__u64 ax, bx, cx, dx, si, di, bp;
+	__u64 r8, r9, r10, r11, r12, r13, r14, r15;
+	__u64 cs, ss;
+};
+
 /* uck_load.c */
 int uck_loadbal_init(void);
 void uck_loadbal_stop(void);
@@ -275,6 +297,7 @@ int uck_cgroup_init(void);
 void uck_cgroup_exit(void);
 int uck_cgroup_update_local(void);
 void uck_handle_cgroup_stats(struct socket *client, struct uck_msg_hdr *hdr);
+void uck_cgroup_attach_task(struct task_struct *task);
 
 /* uck_rdma.c */
 int uck_rdma_init(void);
@@ -286,6 +309,9 @@ bool uck_rdma_available(void);
 void uck_handle_node_announce(struct socket *client, struct uck_msg_hdr *hdr);
 void uck_handle_node_leave(struct socket *client, struct uck_msg_hdr *hdr);
 int uck_node_leave_graceful(void);
+
+/* Node drain */
+int uck_drain_node(u32 node_id);
 
 /* uck_audit.c */
 int uck_audit_init(void);

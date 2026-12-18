@@ -21,7 +21,7 @@ CC ?= gcc
 all: tools
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
 
-tools: uckd uck_test uckctl uck_restore uck_run uck_smp
+tools: uckd uck_test uckctl uck_restore uck_run uck_smp uck_execd
 
 uckd: uckd.c uck.h
 	$(CC) -Wall -O2 -o uckd uckd.c
@@ -41,22 +41,26 @@ uck_run: uck_run.c uck.h
 uck_smp: uck_smp.c uck.h
 	$(CC) -Wall -O2 -o uck_smp uck_smp.c
 
+uck_execd: uck_execd.c uck.h
+	$(CC) -Wall -O2 -o uck_execd uck_execd.c
+
 test:
 	$(MAKE) -C tests test
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
-	rm -f uckd uck_test uckctl uck_restore uck_run uck_smp
+	rm -f uckd uck_test uckctl uck_restore uck_run uck_smp uck_execd
 
-install:
+install: all
 ifdef DESTDIR
-	install -D -m 644 uck.ko $(DESTDIR)/lib/modules/6.1.0-42-amd64/extra/uck.ko
+	install -D -m 644 uck.ko $(DESTDIR)/lib/modules/$(shell uname -r)/extra/uck.ko
 	install -D -m 755 uckd $(DESTDIR)/usr/sbin/uckd
 	install -D -m 755 uck_test $(DESTDIR)/usr/sbin/uck_test
 	install -D -m 755 uckctl $(DESTDIR)/usr/sbin/uckctl
 	install -D -m 755 uck_restore $(DESTDIR)/usr/sbin/uck_restore
 	install -D -m 755 uck_run $(DESTDIR)/usr/sbin/uck_run
 	install -D -m 755 uck_smp $(DESTDIR)/usr/sbin/uck_smp
+	install -D -m 755 uck_execd $(DESTDIR)/usr/sbin/uck_execd
 else
 	$(error DESTDIR is not set. Usage: make install DESTDIR=/mnt/node1)
 endif

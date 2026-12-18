@@ -18,11 +18,13 @@
 
 #include "uck_internal.h"
 
-/* Cluster-wide shared secret for heartbeat HMAC (set via module param) */
-static char uck_cluster_secret[64] = "uck-default-secret-change-me";
+/* Cluster-wide shared secret for heartbeat HMAC (set via module param).
+ * Also used for TLS key derivation in uck_net.c (declared extern in
+ * uck_internal.h). */
+char uck_cluster_secret[64] = "uck-default-secret-change-me";
 module_param_string(cluster_secret, uck_cluster_secret,
 		    sizeof(uck_cluster_secret), 0600);
-MODULE_PARM_DESC(cluster_secret, "Shared secret for heartbeat HMAC");
+MODULE_PARM_DESC(cluster_secret, "Shared secret for heartbeat HMAC and TLS keys");
 
 static void uck_compute_hmac(const void *data, size_t len, u8 *out_hmac)
 {
@@ -127,11 +129,17 @@ static int uck_heartbeat_thread(void *data)
 							 sizeof(uck_state.local_cgroup_stats));
 			}
 
-			/* Adaptive heartbeat failure detection */
+			/* Adaptive heartbeat failure detection.
+			 * A node is considered alive only if we have actually
+			 * received a heartbeat from it (last_heartbeat_received
+			 * is set). Missing our own transmit is not a failure;
+			 * missing their inbound heartbeats is.
+			 */
 			if (node->alive &&
+			    node->last_heartbeat_received &&
 			    time_after(jiffies,
-				       node->last_heartbeat +
-				       msecs_to_jiffies(UCK_HEARTBEAT_INTERVAL_MS))) {
+			       node->last_heartbeat_received +
+			       msecs_to_jiffies(UCK_HEARTBEAT_INTERVAL_MS))) {
 				node->missed_heartbeats++;
 				if (node->missed_heartbeats == 1) {
 					/* First miss: mark suspect */
@@ -200,7 +208,7 @@ void uck_handle_heartbeat(struct socket *client, struct uck_msg_hdr *hdr)
 	for (i = 0; i < uck_state.num_nodes; i++) {
 		if (uck_state.nodes[i].info.node_id == stats.node_id) {
 			uck_state.nodes[i].stats = stats;
-			uck_state.nodes[i].last_heartbeat = jiffies;
+			uck_state.nodes[i].last_heartbeat_received = jiffies;
 			uck_state.nodes[i].alive = true;
 			uck_state.nodes[i].missed_heartbeats = 0;
 			uck_state.nodes[i].suspect = false;

@@ -28,18 +28,11 @@
 #include <linux/signal.h>
 #include <linux/delay.h>
 #include <linux/crc32.h>
+#include <linux/jiffies.h>
 #include <asm/ptrace.h>
-
 #include "uck_internal.h"
 
-/* Per-thread register state for multi-threaded migration */
-struct uck_thread_state {
-	__u32 tid;
-	__u64 ip, sp, flags;
-	__u64 ax, bx, cx, dx, si, di, bp;
-	__u64 r8, r9, r10, r11, r12, r13, r14, r15;
-	__u64 cs, ss;
-};
+#define UCK_MIGRATE_ACK_TIMEOUT_MS 30000 /* 30 seconds */
 
 /*
  * Capture register state from a stopped task.
@@ -304,15 +297,23 @@ static void *uck_checkpoint_process(struct task_struct *task, size_t *out_len)
 
 /*
  * Send checkpointed process state + pages to destination node.
+ *
+ * Two-phase commit:
+ *   Phase 1: send UCK_MSG_MIGRATE_REQ, wait for UCK_MSG_MIGRATE_ACCEPT.
+ *   Phase 2: send proc state + pages + UCK_MSG_MIGRATE_DONE.
+ * The caller (uck_migrate_process) then waits for UCK_MSG_MIGRATE_DONE_ACK
+ * before killing the local copy; on any failure the source threads are
+ * resumed with SIGCONT (rollback).
  */
 static int uck_send_process(u32 dest_node, struct task_struct *task,
 			     void *state_buf, size_t state_len)
 {
 	struct uck_remote_node *dest = NULL;
-	struct uck_msg_hdr hdr;
+	struct uck_msg_hdr hdr, resp;
 	struct mm_struct *mm;
 	struct vm_area_struct *vma;
 	struct vma_iterator vmi;
+	struct __kernel_old_timeval tv;
 	int i, ret;
 
 	for (i = 0; i < uck_state.num_nodes; i++) {
@@ -330,7 +331,50 @@ static int uck_send_process(u32 dest_node, struct task_struct *task,
 			return ret;
 	}
 
-	/* Send process state */
+	/* ---- Phase 1: migration request / accept handshake ---- */
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.type = UCK_MSG_MIGRATE_REQ;
+	hdr.src_node = uck_state.local_node.node_id;
+
+	mutex_lock(&dest->sock_lock);
+	ret = uck_sock_send(dest->sock, &hdr, sizeof(hdr));
+	if (ret < 0) {
+		mutex_unlock(&dest->sock_lock);
+		pr_err("uck: migrate: send MIGRATE_REQ to node %u failed: %d\n",
+		       dest_node, ret);
+		return ret;
+	}
+
+	/* Wait for MIGRATE_ACCEPT with timeout */
+	tv.tv_sec = UCK_MIGRATE_ACK_TIMEOUT_MS / 1000;
+	tv.tv_usec = (UCK_MIGRATE_ACK_TIMEOUT_MS % 1000) * 1000;
+	sock_setsockopt(dest->sock, SOL_SOCKET, SO_RCVTIMEO_OLD,
+			KERNEL_SOCKPTR((char *)&tv), sizeof(tv));
+
+	ret = uck_sock_recv(dest->sock, &resp, sizeof(resp));
+	if (ret < 0) {
+		mutex_unlock(&dest->sock_lock);
+		pr_err("uck: migrate: no MIGRATE_ACCEPT from node %u: %d\n",
+		       dest_node, ret);
+		return ret;
+	}
+	if (resp.type != UCK_MSG_MIGRATE_ACCEPT) {
+		mutex_unlock(&dest->sock_lock);
+		pr_err("uck: migrate: node %u rejected migration (type %u)\n",
+		       dest_node, resp.type);
+		uck_audit_log("migration",
+			      "rejected by dest node %u (resp type %u)",
+			      dest_node, resp.type);
+		return -EPROTO;
+	}
+	mutex_unlock(&dest->sock_lock);
+
+	uck_audit_log("migration", "MIGRATE_ACCEPT from node %u for pid %u",
+		      dest_node, task_pid_nr(task));
+	pr_info("uck: migrate: MIGRATE_ACCEPT from node %u for pid %u\n",
+		dest_node, task_pid_nr(task));
+
+	/* ---- Phase 2: send proc state + pages + MIGRATE_DONE ---- */
 	memset(&hdr, 0, sizeof(hdr));
 	hdr.type = UCK_MSG_PROC_STATE;
 	hdr.src_node = uck_state.local_node.node_id;
@@ -353,9 +397,10 @@ static int uck_send_process(u32 dest_node, struct task_struct *task,
 		for_each_vma(vmi, vma) {
 			unsigned long addr;
 
-			if (vma->vm_file)
-				continue;
-
+			/* Send pages for ALL VMAs, including file-backed.
+			 * The restore overlays received data on top of
+			 * file-mapped pages, ensuring correctness even if
+			 * the file differs between nodes. */
 			for (addr = vma->vm_start; addr < vma->vm_end;
 			     addr += PAGE_SIZE) {
 				struct page *page;
@@ -504,6 +549,7 @@ int uck_migrate_process(u32 pid, u32 dest_node)
 
 	if (ret < 0) {
 		pr_err("uck: migrate: send failed: %d\n", ret);
+		/* Rollback: resume all source threads */
 		{
 			struct task_struct *t;
 			rcu_read_lock();
@@ -515,7 +561,92 @@ int uck_migrate_process(u32 pid, u32 dest_node)
 		return ret;
 	}
 
-	/* Kill all threads of the local copy */
+	/* ---- Phase 3: wait for MIGRATE_DONE_ACK from destination ---- */
+	{
+		struct uck_remote_node *dest = NULL;
+		struct uck_msg_hdr resp;
+		struct __kernel_old_timeval tv;
+		int dest_idx, i;
+
+		for (i = 0; i < uck_state.num_nodes; i++) {
+			if (uck_state.nodes[i].info.node_id == dest_node) {
+				dest = &uck_state.nodes[i];
+				break;
+			}
+		}
+		if (!dest) {
+			pr_err("uck: migrate: dest node %u not found\n",
+			       dest_node);
+			/* Rollback */
+			{
+				struct task_struct *t;
+				rcu_read_lock();
+				for_each_thread(task, t)
+					send_sig(SIGCONT, t, 1);
+				rcu_read_unlock();
+			}
+			put_task_struct(task);
+			return -ENOENT;
+		}
+
+		mutex_lock(&dest->sock_lock);
+		tv.tv_sec = UCK_MIGRATE_ACK_TIMEOUT_MS / 1000;
+		tv.tv_usec = (UCK_MIGRATE_ACK_TIMEOUT_MS % 1000) * 1000;
+		sock_setsockopt(dest->sock, SOL_SOCKET, SO_RCVTIMEO_OLD,
+				KERNEL_SOCKPTR((char *)&tv), sizeof(tv));
+
+		ret = uck_sock_recv(dest->sock, &resp, sizeof(resp));
+		mutex_unlock(&dest->sock_lock);
+
+		if (ret < 0) {
+			pr_err("uck: migrate: timed out waiting for "
+			       "MIGRATE_DONE_ACK from node %u: %d\n",
+			       dest_node, ret);
+			uck_audit_log("migration",
+				      "rollback: no DONE_ACK from node %u "
+				      "for pid %u (err %d)",
+				      dest_node, pid, ret);
+			/* Rollback: resume all source threads */
+			{
+				struct task_struct *t;
+				rcu_read_lock();
+				for_each_thread(task, t)
+					send_sig(SIGCONT, t, 1);
+				rcu_read_unlock();
+			}
+			put_task_struct(task);
+			return -ETIMEDOUT;
+		}
+		if (resp.type != UCK_MSG_MIGRATE_DONE_ACK) {
+			pr_err("uck: migrate: expected MIGRATE_DONE_ACK, "
+			       "got type %u from node %u\n",
+			       resp.type, dest_node);
+			uck_audit_log("migration",
+				      "rollback: unexpected resp type %u from "
+				      "node %u for pid %u",
+				      resp.type, dest_node, pid);
+			/* Rollback: resume all source threads */
+			{
+				struct task_struct *t;
+				rcu_read_lock();
+				for_each_thread(task, t)
+					send_sig(SIGCONT, t, 1);
+				rcu_read_unlock();
+			}
+			put_task_struct(task);
+			return -EPROTO;
+		}
+
+		uck_audit_log("migration",
+			      "MIGRATE_DONE_ACK from node %u for pid %u — "
+			      "migration committed",
+			      dest_node, pid);
+		pr_info("uck: migrate: MIGRATE_DONE_ACK from node %u for "
+			"pid %u — migration committed\n", dest_node, pid);
+	}
+
+	/* Kill all threads of the local copy — only after destination
+	 * confirms restore succeeded (two-phase commit). */
 	{
 		struct task_struct *t;
 		rcu_read_lock();

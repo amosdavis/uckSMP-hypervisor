@@ -29,6 +29,71 @@
 
 #define UCK_PROTOCOL_VERSION  2   /* Wire protocol version */
 
+/* Message header flags (struct uck_msg_hdr.flags) */
+#define UCK_MSG_FLAG_ENCRYPTED  0x00000001  /* Sent over encrypted transport */
+
+/*
+ * encrypt_traffic - Enable optional transport encryption (TLS/mTLS).
+ * Disabled by default (0). When set to 1, sockets are upgraded to kernel
+ * TLS (ktls) at connect/accept time when encrypt_provider="ktls", use
+ * cert-bound keys when encrypt_provider="certs", or use the XOR
+ * placeholder when encrypt_provider="xor". The ktls provider
+ * (uck_crypto_ktls in uck_net.c) upgrades sockets via kernel_setsockopt
+ * SOL_TLS TLS_TX/TLS_RX; once upgraded, kernel_sendmsg/kernel_recvmsg
+ * encrypt/decrypt transparently in the kernel TLS layer. The certs
+ * provider (uck_crypto_certs) derives keys from the node certificate
+ * material (tls_ca_cert, tls_node_cert, tls_node_key module params) —
+ * cert-bound key establishment, NOT a full X.509 handshake with CA
+ * verification of the peer's identity chain.
+ *
+ * Usage:
+ *   insmod uck.ko encrypt_traffic=1 encrypt_provider=ktls  # real TLS
+ *   insmod uck.ko encrypt_traffic=1 encrypt_provider=certs \
+ *       tls_ca_cert=/etc/uck/ca.pem tls_node_cert=/etc/uck/node.pem \
+ *       tls_node_key=/etc/uck/node.key                     # cert-bound TLS
+ *   insmod uck.ko encrypt_traffic=1 encrypt_provider=xor   # XOR placeholder
+ *   insmod uck.ko                                          # plain TCP (default)
+ *
+ * The cluster_secret module param (default "uck-default-secret-change-me")
+ * is used to derive the TLS session key via SHA-256 for the ktls provider.
+ * All nodes in the cluster must share the same secret for ktls to work.
+ * The certs provider instead derives keys from the node's private key and
+ * CA certificate (SHA-256 over node_key || ca_cert).
+ */
+
+/*
+ * Encryption provider interface (pluggable transport encryption).
+ *
+ * Implementations transform payload bytes in place and must preserve the
+ * buffer length so wire framing is unchanged; only payload bytes are
+ * transformed. encrypt/decrypt are invoked from uck_sock_send()/
+ * uck_sock_recv() only while encrypt_traffic is set; with encryption
+ * disabled no provider call ever happens and the plain TCP path is
+ * byte-identical. The active provider is selected once at module init via
+ * uck_crypto_set_provider() and is read-only thereafter.
+ */
+struct uck_crypto_ops {
+	const char *name;
+	int  (*init)(void);
+	void (*exit)(void);
+	void (*encrypt)(void *buf, int len);
+	void (*decrypt)(void *buf, int len);
+};
+
+/* Built-in providers (defined in uck_net.c) */
+extern const struct uck_crypto_ops uck_crypto_xor;
+extern const struct uck_crypto_ops uck_crypto_ktls;
+extern const struct uck_crypto_ops uck_crypto_certs;
+
+/*
+ * Select the active crypto provider by name (NULL/""/"xor" selects the
+ * default xor provider). Called once at module init. Returns 0 on success,
+ * -ENOENT for an unknown name, or the provider's init() error (e.g. -ENOSYS
+ * for the ktls placeholder). On error the previously selected provider
+ * remains active.
+ */
+int uck_crypto_set_provider(const char *name);
+
 /* Page states in the coherence protocol */
 enum uck_page_state {
 	UCK_PAGE_INVALID = 0,
@@ -118,6 +183,8 @@ struct uck_job_info {
 	__u32 state;            /* enum uck_job_state */
 	__s32 exit_code;        /* Exit code (-1 if not done) */
 	__u32 src_node;         /* Node that submitted the job */
+	__u32 uid;              /* User ID to run as */
+	__u32 gid;              /* Group ID to run as */
 	char  command[512];
 };
 
@@ -153,7 +220,8 @@ enum uck_msg_type {
 	UCK_MSG_MIGRATE_REJECT,
 	UCK_MSG_PROC_STATE,     /* Serialized process state follows */
 	UCK_MSG_PROC_PAGES,     /* Memory pages for migrated process */
-	UCK_MSG_MIGRATE_DONE,
+	UCK_MSG_MIGRATE_DONE,   /* Source: migration transfer complete */
+	UCK_MSG_MIGRATE_DONE_ACK, /* Dest: restore confirmed — commit migration */
 	UCK_MSG_MIGRATE_FAIL,
 
 	/* Remote execution */
@@ -301,6 +369,21 @@ struct uck_fd_desc {
 	char  path[256];
 };
 
+/* Job execution dequeue/done structs (UCK_IOC_EXEC_DEQUEUE / UCK_IOC_EXEC_DONE) */
+struct uck_exec_dequeue {
+	__u32 job_id;       /* output: job id, 0 if none pending */
+	__u32 uid;          /* output: uid to run as */
+	__u32 gid;          /* output: gid to run as */
+	__u32 src_node;     /* output: submitting node */
+	char  command[512]; /* output: command to run */
+	char  workdir[256]; /* output: working directory */
+};
+
+struct uck_exec_done {
+	__u32 job_id;       /* input: job id */
+	__s32 exit_code;    /* input: exit code */
+};
+
 /* SMP mode request */
 struct uck_smp_req {
 	__u32 pid;              /* PID to enable SMP for (0 = calling process) */
@@ -325,5 +408,8 @@ struct uck_smp_req {
 #define UCK_IOC_GET_CGROUP     _IOR(UCK_IOC_MAGIC, 13, struct uck_cgroup_stats)
 #define UCK_IOC_SET_REGION_ACL _IOW(UCK_IOC_MAGIC, 14, struct uck_region_acl)
 #define UCK_IOC_FORCE_NODE_STATE _IOW(UCK_IOC_MAGIC, 15, struct uck_node_info)
+#define UCK_IOC_EXEC_DEQUEUE   _IOWR(UCK_IOC_MAGIC, 16, struct uck_exec_dequeue)
+#define UCK_IOC_EXEC_DONE      _IOW(UCK_IOC_MAGIC, 17, struct uck_exec_done)
+#define UCK_IOC_NODE_DRAIN       _IOW(UCK_IOC_MAGIC, 18, struct uck_node_info)
 
 #endif /* _UCK_H_ */

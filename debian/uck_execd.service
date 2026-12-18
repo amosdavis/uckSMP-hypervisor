@@ -1,0 +1,11 @@
+[Unit]
+Description=UCK Job Execution Daemon
+After=uckd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/uck_execd
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

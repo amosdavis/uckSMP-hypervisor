@@ -23,14 +23,7 @@ mkdir -p "${DKMS_DIR}/DEBIAN"
 mkdir -p "${DKMS_DIR}/usr/src/ucksmp-${VERSION}"
 
 # Copy kernel module sources
-cp "${SRCDIR}"/uck_main.c "${SRCDIR}"/uck_region.c "${SRCDIR}"/uck_page.c \
-   "${SRCDIR}"/uck_net.c "${SRCDIR}"/uck_heartbeat.c "${SRCDIR}"/uck_sysinfo.c \
-   "${SRCDIR}"/uck_proc.c "${SRCDIR}"/uck_migrate.c "${SRCDIR}"/uck_load.c \
-   "${SRCDIR}"/uck_exec.c "${SRCDIR}"/uck_hyper.c "${SRCDIR}"/uck_batch.c \
-   "${SRCDIR}"/uck_futex.c "${SRCDIR}"/uck_cgroup.c "${SRCDIR}"/uck_rdma.c \
-   "${SRCDIR}"/uck_join.c \
-   "${SRCDIR}"/uck.h "${SRCDIR}"/uck_internal.h \
-   "${SRCDIR}"/Kbuild "${SRCDIR}"/Makefile \
+cp -r "${SRCDIR}"/*.c "${SRCDIR}"/*.h "${SRCDIR}"/arch "${SRCDIR}"/Kbuild "${SRCDIR}"/Makefile \
    "${DKMS_DIR}/usr/src/ucksmp-${VERSION}/"
 
 cp "${SRCDIR}/debian/dkms.conf" "${DKMS_DIR}/usr/src/ucksmp-${VERSION}/dkms.conf"
@@ -90,11 +83,17 @@ TOOLS_DIR="${BUILDDIR}/${TOOLS_PKG}"
 
 mkdir -p "${TOOLS_DIR}/DEBIAN"
 mkdir -p "${TOOLS_DIR}/usr/sbin"
+mkdir -p "${TOOLS_DIR}/lib/systemd/system"
 
 # Build userspace tools
 make -C "${SRCDIR}" tools
-for tool in uckd uckctl uck_smp uck_run uck_test uck_restore; do
+for tool in uckd uckctl uck_smp uck_run uck_test uck_restore uck_execd; do
     install -m 755 "${SRCDIR}/${tool}" "${TOOLS_DIR}/usr/sbin/${tool}"
+done
+
+# systemd units
+for unit in uckd.service uck_execd.service; do
+    install -m 644 "${SRCDIR}/debian/${unit}" "${TOOLS_DIR}/lib/systemd/system/${unit}"
 done
 
 cat > "${TOOLS_DIR}/DEBIAN/control" <<EOF
@@ -103,7 +102,7 @@ Version: ${VERSION}
 Architecture: amd64
 Maintainer: Amos Davis <amosdavis@users.noreply.github.com>
 Depends: libc6
-Recommends: ucksmp-dkms
+Recommends: ucksmp-dkms, pool
 Section: admin
 Priority: optional
 Homepage: https://github.com/amosdavis/uckSMP-hypervisor

@@ -16,9 +16,16 @@
 #include <linux/mutex.h>
 #include <linux/uaccess.h>
 #include <linux/highmem.h>
+#include <linux/capability.h>
+#include <linux/net.h>
+#include <linux/in.h>
+#include <linux/socket.h>
+#include <net/sock.h>
 
 #include "uck.h"
 #include "uck_internal.h"
+
+#include "arch/uck_arch.h"
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("uck");
@@ -32,6 +39,33 @@ static struct device *uck_device;
 
 /* Global UCK state */
 struct uck_state uck_state;
+
+/* ---- Optional transport encryption (opt-in, disabled by default) ---- */
+
+/*
+ * encrypt_traffic - Enable optional transport encryption (TLS/mTLS).
+ * Default 0 (off) so plain TCP behavior is byte-identical when not requested.
+ * Set to 1 to route all socket send/recv through the active crypto provider
+ * (see uck_crypto_ops in uck.h). The default provider is a stub (XOR) in
+ * uck_net.c pending real ktls integration; see ENCRYPTION_STUB_REPLACE_WITH_KTLS
+ * there.
+ */
+module_param_bool(encrypt_traffic, 0444);
+MODULE_PARM_DESC(encrypt_traffic, "Enable optional transport encryption (default off)");
+
+/*
+ * encrypt_provider - Name of the crypto provider to use when
+ * encrypt_traffic is enabled. Default "xor" (built-in placeholder stub).
+ * "ktls" is reserved for future kernel TLS integration and currently
+ * fails provider init (-ENOSYS). Selected once at module init via
+ * uck_crypto_set_provider(); an unknown or failing provider logs an error
+ * and the default xor provider remains active (the plain TCP path is
+ * unaffected since it never dereferences the provider).
+ */
+static char *encrypt_provider = "xor";
+module_param(encrypt_provider, charp, 0444);
+MODULE_PARM_DESC(encrypt_provider,
+		 "Crypto provider for encrypt_traffic (default: xor)");
 
 /* ---- Page fault handler ---- */
 
@@ -338,6 +372,11 @@ static int uck_mmap(struct file *filp, struct vm_area_struct *vma)
 	return 0;
 }
 
+static bool uck_privileged(void)
+{
+	return capable(CAP_SYS_ADMIN);
+}
+
 static long uck_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	int ret = 0;
@@ -349,6 +388,11 @@ static long uck_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 	switch (cmd) {
 	case UCK_IOC_SET_NODE: {
+		if (!uck_privileged()) {
+			pr_warn_ratelimited("uck: UCK_IOC_SET_NODE denied: missing CAP_SYS_ADMIN\n");
+			ret = -EPERM;
+			break;
+		}
 		struct uck_node_info info;
 		if (copy_from_user(&info, (void __user *)arg, sizeof(info)))
 			return -EFAULT;
@@ -369,6 +413,11 @@ static long uck_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	}
 
 	case UCK_IOC_ADD_NODE: {
+		if (!uck_privileged()) {
+			pr_warn_ratelimited("uck: UCK_IOC_ADD_NODE denied: missing CAP_SYS_ADMIN\n");
+			ret = -EPERM;
+			break;
+		}
 		struct uck_node_info info;
 		if (copy_from_user(&info, (void __user *)arg, sizeof(info)))
 			return -EFAULT;
@@ -382,6 +431,11 @@ static long uck_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	}
 
 	case UCK_IOC_CREATE_REGION: {
+		if (!uck_privileged()) {
+			pr_warn_ratelimited("uck: UCK_IOC_CREATE_REGION denied: missing CAP_SYS_ADMIN\n");
+			ret = -EPERM;
+			break;
+		}
 		struct uck_region_info rinfo;
 		if (copy_from_user(&rinfo, (void __user *)arg, sizeof(rinfo)))
 			return -EFAULT;
@@ -397,6 +451,11 @@ static long uck_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	}
 
 	case UCK_IOC_JOIN_REGION: {
+		if (!uck_privileged()) {
+			pr_warn_ratelimited("uck: UCK_IOC_JOIN_REGION denied: missing CAP_SYS_ADMIN\n");
+			ret = -EPERM;
+			break;
+		}
 		struct uck_region_info rinfo;
 		if (copy_from_user(&rinfo, (void __user *)arg, sizeof(rinfo)))
 			return -EFAULT;
@@ -408,7 +467,24 @@ static long uck_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		break;
 	}
 
+	case UCK_IOC_GET_STATUS: {
+		if (!uck_privileged()) {
+			pr_warn_ratelimited("uck: UCK_IOC_GET_STATUS denied: missing CAP_SYS_ADMIN\n");
+			ret = -EPERM;
+			break;
+		}
+		struct uck_node_info info = uck_state.local_node;
+		if (copy_to_user((void __user *)arg, &info, sizeof(info)))
+			return -EFAULT;
+		break;
+	}
+
 	case UCK_IOC_MIGRATE_PROC: {
+		if (!uck_privileged()) {
+			pr_warn_ratelimited("uck: UCK_IOC_MIGRATE_PROC denied: missing CAP_SYS_ADMIN\n");
+			ret = -EPERM;
+			break;
+		}
 		struct uck_migrate_req mreq;
 		if (copy_from_user(&mreq, (void __user *)arg, sizeof(mreq)))
 			return -EFAULT;
@@ -425,6 +501,11 @@ static long uck_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	}
 
 	case UCK_IOC_REMOTE_EXEC: {
+		if (!uck_privileged()) {
+			pr_warn_ratelimited("uck: UCK_IOC_REMOTE_EXEC denied: missing CAP_SYS_ADMIN\n");
+			ret = -EPERM;
+			break;
+		}
 		struct uck_remote_exec_req ereq;
 		if (copy_from_user(&ereq, (void __user *)arg, sizeof(ereq)))
 			return -EFAULT;
@@ -478,9 +559,36 @@ static long uck_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		break;
 	}
 
-	case UCK_IOC_NODE_LEAVE:
+	case UCK_IOC_NODE_LEAVE: {
+		if (!uck_privileged()) {
+			pr_warn_ratelimited("uck: UCK_IOC_NODE_LEAVE denied: missing CAP_SYS_ADMIN\n");
+			ret = -EPERM;
+			break;
+		}
 		ret = uck_node_leave_graceful();
 		break;
+	}
+
+	case UCK_IOC_NODE_DRAIN: {
+		if (!uck_privileged()) {
+			pr_warn_ratelimited("uck: UCK_IOC_NODE_DRAIN denied: missing CAP_SYS_ADMIN\n");
+			ret = -EPERM;
+			break;
+		}
+		{
+			struct uck_node_info info;
+			if (copy_from_user(&info, (void __user *)arg, sizeof(info)))
+				return -EFAULT;
+			ret = uck_drain_node(info.node_id);
+			if (ret == -EINPROGRESS)
+				pr_warn_ratelimited("uck: node %u already draining\n", info.node_id);
+			else if (ret == -EINVAL)
+				pr_warn("uck: drain: node %u not found\n", info.node_id);
+			else
+				pr_info("uck: node %u drain initiated\n", info.node_id);
+		}
+		break;
+	}
 
 	case UCK_IOC_GET_CGROUP: {
 		struct uck_cgroup_stats cstats;
@@ -488,6 +596,103 @@ static long uck_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		cstats = uck_state.local_cgroup_stats;
 		if (copy_to_user((void __user *)arg, &cstats, sizeof(cstats)))
 			return -EFAULT;
+		break;
+	}
+
+	case UCK_IOC_SET_REGION_ACL: {
+		if (!uck_privileged()) {
+			pr_warn_ratelimited("uck: UCK_IOC_SET_REGION_ACL denied: missing CAP_SYS_ADMIN\n");
+			ret = -EPERM;
+			break;
+		}
+		struct uck_region_acl acl;
+		if (copy_from_user(&acl, (void __user *)arg, sizeof(acl)))
+			return -EFAULT;
+		mutex_lock(&uck_state.lock);
+		struct uck_region *region = uck_find_region(acl.region_id);
+		if (!region) {
+			mutex_unlock(&uck_state.lock);
+			ret = -EINVAL;
+			break;
+		}
+		mutex_lock(&region->lock);
+		region->acl = acl;
+		mutex_unlock(&region->lock);
+		mutex_unlock(&uck_state.lock);
+		pr_info("uck: set ACL on region %llu owner_uid=%u owner_gid=%u mode=%o\n",
+			acl.region_id, acl.owner_uid, acl.owner_gid, acl.mode);
+		break;
+	}
+
+	case UCK_IOC_FORCE_NODE_STATE: {
+		if (!uck_privileged()) {
+			pr_warn_ratelimited("uck: UCK_IOC_FORCE_NODE_STATE denied: missing CAP_SYS_ADMIN\n");
+			ret = -EPERM;
+			break;
+		}
+		struct uck_node_info info;
+		if (copy_from_user(&info, (void __user *)arg, sizeof(info)))
+			return -EFAULT;
+		mutex_lock(&uck_state.lock);
+		uck_state.local_node = info;
+		uck_state.initialized = true;
+		mutex_unlock(&uck_state.lock);
+		pr_info("uck: forced node state id=%u ip=0x%08x port=%u\n",
+			info.node_id, info.ip_addr, info.port);
+		break;
+	}
+
+	case UCK_IOC_EXEC_DEQUEUE: {
+		if (!uck_privileged()) {
+			pr_warn_ratelimited("uck: UCK_IOC_EXEC_DEQUEUE denied: missing CAP_SYS_ADMIN\n");
+			ret = -EPERM;
+			break;
+		}
+		struct uck_exec_dequeue deq;
+		int i, found = 0;
+		memset(&deq, 0, sizeof(deq));
+		mutex_lock(&uck_state.jobs_lock);
+		for (i = 0; i < UCK_MAX_JOBS; i++) {
+			if (uck_state.jobs[i].state == UCK_JOB_PENDING) {
+				deq.job_id = uck_state.jobs[i].job_id;
+				deq.uid = uck_state.jobs[i].uid;
+				deq.gid = uck_state.jobs[i].gid;
+				deq.src_node = uck_state.jobs[i].src_node;
+				strscpy(deq.command, uck_state.jobs[i].command,
+					sizeof(deq.command));
+				strscpy(deq.workdir, "", sizeof(deq.workdir));
+				uck_state.jobs[i].state = UCK_JOB_RUNNING;
+				found = 1;
+				break;
+			}
+		}
+		mutex_unlock(&uck_state.jobs_lock);
+		if (copy_to_user((void __user *)arg, &deq, sizeof(deq)))
+			return -EFAULT;
+		break;
+	}
+
+	case UCK_IOC_EXEC_DONE: {
+		if (!uck_privileged()) {
+			pr_warn_ratelimited("uck: UCK_IOC_EXEC_DONE denied: missing CAP_SYS_ADMIN\n");
+			ret = -EPERM;
+			break;
+		}
+		struct uck_exec_done done;
+		int i;
+		if (copy_from_user(&done, (void __user *)arg, sizeof(done)))
+			return -EFAULT;
+		mutex_lock(&uck_state.jobs_lock);
+		for (i = 0; i < UCK_MAX_JOBS; i++) {
+			if (uck_state.jobs[i].job_id == done.job_id) {
+				uck_state.jobs[i].exit_code = done.exit_code;
+				uck_state.jobs[i].state =
+					(done.exit_code == 0) ? UCK_JOB_DONE
+							      : UCK_JOB_FAILED;
+				break;
+			}
+		}
+		mutex_unlock(&uck_state.jobs_lock);
 		break;
 	}
 
@@ -551,6 +756,37 @@ static int __init uck_init(void)
 
 	pr_info("uck: module loaded, /dev/%s created (major %d)\n",
 		UCK_DEVICE_NAME, MAJOR(uck_devno));
+
+	/*
+	 * Select the transport encryption provider. The provider pointer is
+	 * only dereferenced when encrypt_traffic is set, so a failed selection
+	 * does not break the default (plain TCP) path; warn and keep the
+	 * default provider.
+	 */
+	ret = uck_crypto_set_provider(encrypt_provider);
+	if (ret < 0) {
+		pr_err("uck: crypto provider '%s' unavailable (%d); "
+		       "using default\n", encrypt_provider, ret);
+	}
+
+	if (encrypt_traffic)
+		pr_info("uck: transport encryption ENABLED\n");
+	else
+		pr_info("uck: transport encryption disabled (plain TCP)\n");
+
+	/*
+	 * UCK always uses plain TCP sockets. When POOL's kernel module is
+	 * loaded with an identity, its any-port takeover carries these
+	 * connections over POOL transparently (the module answers the POOL
+	 * handshake and UCK reads/writes plain bytes); when POOL is absent,
+	 * the connection is plain TCP. UCK does not need to know which.
+	 */
+
+	/* Detect CPU features for migration compatibility */
+	uck_state.local_cpu_features = uck_arch_detect_features();
+	pr_info("uck: CPU features: 0x%llx (%s)\n",
+		(unsigned long long)uck_state.local_cpu_features,
+		uck_arch_name());
 
 	/* Create /proc/uck */
 	uck_sysinfo_init();

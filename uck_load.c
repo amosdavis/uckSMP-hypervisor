@@ -35,6 +35,8 @@ static struct uck_remote_node *uck_find_least_loaded(void)
 
 		if (!node->alive)
 			continue;
+		if (node->draining)
+			continue;
 
 		/* Multi-factor load scoring:
 		 *   CPU load:       40% weight

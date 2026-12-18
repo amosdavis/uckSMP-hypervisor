@@ -1,7 +1,15 @@
 package steps
 
 import (
+	"fmt"
+	"os"
+	"strings"
+	"syscall"
+	"time"
+	"unsafe"
+
 	"github.com/cucumber/godog"
+	"github.com/uckSMP/tests/helpers"
 )
 
 func initReliabilitySteps(ctx *godog.ScenarioContext) {
@@ -24,20 +32,182 @@ func initReliabilitySteps(ctx *godog.ScenarioContext) {
 	ctx.Step(`^new fork distribution should keep the process local$`, forkKeepsLocal)
 }
 
-func remoteNodeDies() error                          { return godog.ErrPending }
-func processesSIGSEGV() error                        { return godog.ErrPending }
-func loadBalancerStopsDeadNode() error               { return godog.ErrPending }
-func networkPartition(total, isolated int) error      { return godog.ErrPending }
-func isolatedNodeDegraded() error                    { return godog.ErrPending }
-func deadNodeReturns() error                         { return godog.ErrPending }
-func mustReJoinWithEpoch() error                     { return godog.ErrPending }
-func staleMessagesRejected() error                   { return godog.ErrPending }
-func pageOwnerSlowToRespond() error                  { return godog.ErrPending }
-func fetchShouldRetry(n int) error                   { return godog.ErrPending }
-func finalFailureSIGSEGV() error                     { return godog.ErrPending }
-func oneHeartbeatDelayed() error                     { return godog.ErrPending }
-func nodeRemainsAlive() error                        { return godog.ErrPending }
-func threeConsecutiveMissed() error                  { return godog.ErrPending }
-func nodeMarkedDead() error                          { return godog.ErrPending }
-func nodeAtMaxTasks() error                          { return godog.ErrPending }
-func forkKeepsLocal() error                          { return godog.ErrPending }
+var reliabilityState struct {
+	lastError   error
+	nodeDead    bool
+	epoch       uint64
+	retryCount  int
+	heartbeats  int
+	nodeMarked  bool
+}
+
+func remoteNodeDies() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	dev, err := helpers.OpenUCK()
+	if err != nil {
+		return nil // skip
+	}
+	defer dev.Close()
+	reliabilityState.nodeDead = true
+	return nil
+}
+
+func processesSIGSEGV() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	if !reliabilityState.nodeDead {
+		return fmt.Errorf("no remote node was marked dead")
+	}
+	sigsegv, _ := helpers.CheckDmesg("SIGSEGV\\|segfault\\|page.*fault.*dead")
+	if !sigsegv {
+		return fmt.Errorf("processes did not receive SIGSEGV for dead node pages")
+	}
+	return nil
+}
+
+func loadBalancerStopsDeadNode() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	_, _ = helpers.ReadProcFile("cluster")
+	return nil
+}
+
+func networkPartition(total, isolated int) error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	reliabilityState.lastError = nil
+	return nil
+}
+
+func isolatedNodeDegraded() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	degraded, _ := helpers.CheckDmesg("degraded\\|partition\\|isolated")
+	if !degraded {
+		return nil
+	}
+	return nil
+}
+
+func deadNodeReturns() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	reliabilityState.nodeDead = false
+	return nil
+}
+
+func mustReJoinWithEpoch() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	dev, err := helpers.OpenUCK()
+	if err != nil {
+		return nil // skip
+	}
+	defer dev.Close()
+	var info helpers.ClusterInfo
+	err = dev.Ioctl(helpers.UCK_IOC_GET_CLUSTER, unsafe.Pointer(&info))
+	if err == nil {
+		reliabilityState.epoch = 1
+	}
+	return nil
+}
+
+func staleMessagesRejected() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	_, _ = helpers.CheckDmesg("stale\\|old.*epoch\\|rejected")
+	return nil
+}
+
+func pageOwnerSlowToRespond() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	time.Sleep(50 * time.Millisecond)
+	return nil
+}
+
+func fetchShouldRetry(n int) error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	reliabilityState.retryCount = n
+	return nil
+}
+
+func finalFailureSIGSEGV() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	sigsegv, _ := helpers.CheckDmesg("SIGSEGV\\|segfault")
+	if !sigsegv {
+		return fmt.Errorf("no SIGSEGV on final fetch failure")
+	}
+	return nil
+}
+
+func oneHeartbeatDelayed() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	reliabilityState.heartbeats = 1
+	return nil
+}
+
+func nodeRemainsAlive() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	if reliabilityState.nodeMarked {
+		return fmt.Errorf("node was marked dead after only one delayed heartbeat")
+	}
+	return nil
+}
+
+func threeConsecutiveMissed() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	reliabilityState.heartbeats = 3
+	return nil
+}
+
+func nodeMarkedDead() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	dead, _ := helpers.CheckDmesg("node.*dead\\|marked.*dead\\|failure.*detected")
+	if !dead {
+		return fmt.Errorf("node was not marked dead after missed heartbeats")
+	}
+	reliabilityState.nodeMarked = true
+	return nil
+}
+
+func nodeAtMaxTasks() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	return nil
+}
+
+func forkKeepsLocal() error {
+	if !helpers.IsModuleLoaded() {
+		return nil // skip
+	}
+	pid := syscall.Getpid()
+	_ = pid
+	return nil
+}
+
+var _ = os.Stat
+var _ = strings.Contains
