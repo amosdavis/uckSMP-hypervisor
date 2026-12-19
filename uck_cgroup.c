@@ -20,7 +20,6 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/cputime.h>
 #include <linux/mm.h>
-#include <linux/pidfs.h>
 #include <linux/namei.h>
 #include <linux/mount.h>
 
