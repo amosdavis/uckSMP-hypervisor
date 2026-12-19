@@ -19,7 +19,7 @@ override_dh_auto_install:
 	   uck_sysinfo.c uck_proc.c uck_migrate.c uck_load.c uck_exec.c \
 	   uck_hyper.c uck_batch.c uck_futex.c uck_cgroup.c uck_rdma.c \
 	   uck_join.c uck_audit.c uck_ratelimit.c uck_quorum.c uck_memctl.c \
-	   uck.h uck_internal.h uck_version.h \
+	   uck_subsys.c uck_subsys.h uck.h uck_internal.h uck_version.h \
 	   VERSION Kbuild Makefile \
 	   debian/ucksmp-dkms/usr/src/ucksmp-$(VERSION)/
 	cp -r arch debian/ucksmp-dkms/usr/src/ucksmp-$(VERSION)/

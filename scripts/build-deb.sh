@@ -50,6 +50,7 @@ cp "${SRCDIR}"/uck_main.c "${SRCDIR}"/uck_region.c "${SRCDIR}"/uck_page.c \
    "${SRCDIR}"/uck_futex.c "${SRCDIR}"/uck_cgroup.c "${SRCDIR}"/uck_rdma.c \
    "${SRCDIR}"/uck_join.c "${SRCDIR}"/uck_audit.c "${SRCDIR}"/uck_ratelimit.c \
    "${SRCDIR}"/uck_quorum.c "${SRCDIR}"/uck_memctl.c \
+   "${SRCDIR}"/uck_subsys.c "${SRCDIR}"/uck_subsys.h \
    "${SRCDIR}"/uck.h "${SRCDIR}"/uck_internal.h \
    "${SRCDIR}"/uck_version.h "${SRCDIR}"/VERSION \
    "${SRCDIR}"/Kbuild "${SRCDIR}"/Makefile \
