@@ -42,7 +42,7 @@
  * crypto provider (see uck_crypto_ops in uck.h).
  */
 bool encrypt_traffic;
-module_param_bool(encrypt_traffic, encrypt_traffic, 0444);
+module_param_named(encrypt_traffic, encrypt_traffic, bool, 0444);
 MODULE_PARM_DESC(encrypt_traffic,
 		 "Enable optional transport encryption (default off)");
 
