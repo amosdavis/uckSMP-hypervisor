@@ -118,10 +118,15 @@ static char *trim(char *s)
  * This fills in defaults; command-line arguments parsed afterwards override
  * scalar values and append to the remote/region lists.
  */
+struct uck_region_cfg {
+	struct uck_region_info info;
+	int is_create; /* 1=create, 0=join */
+};
+
 static int parse_config(const char *path,
                         int *node_id, char **ip_str, int *port,
                         struct uck_node_info *remotes, int *num_remotes,
-                        struct { struct uck_region_info info; int is_create; } *regions,
+                        struct uck_region_cfg *regions,
                         int *num_regions)
 {
 	FILE *f = fopen(path, "r");
@@ -221,10 +226,7 @@ int main(int argc, char *argv[])
 	struct uck_node_info remotes[UCK_MAX_NODES];
 	int num_remotes = 0;
 
-	struct {
-		struct uck_region_info info;
-		int is_create; /* 1=create, 0=join */
-	} regions[UCK_MAX_REGIONS];
+	struct uck_region_cfg regions[UCK_MAX_REGIONS];
 	int num_regions = 0;
 
 	/* Locate --config first so config defaults load before CLI overrides. */

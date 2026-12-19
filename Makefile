@@ -121,9 +121,6 @@ uck_run: uck_run.c uck.h $(VERSION_HEADER)
 uck_smp: uck_smp.c uck.h $(VERSION_HEADER)
 	$(CC) $(CFLAGS) -o uck_smp uck_smp.c
 
-uck_execd: uck_execd.c uck.h
-	$(CC) -Wall -O2 -o uck_execd uck_execd.c
-
 test:
 	$(MAKE) -C tests test
 

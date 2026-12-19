@@ -377,7 +377,6 @@ static const struct proc_ops uck_proc_cgroup_ops = {
 
 int uck_cgroup_init(void)
 {
-	struct dentry *ctrl = NULL;
 	struct path cgroup2_path;
 	int err;
 
@@ -390,10 +389,16 @@ int uck_cgroup_init(void)
 	 */
 	err = kern_path("/sys/fs/cgroup", LOOKUP_DIRECTORY, &cgroup2_path);
 	if (err == 0) {
-		ctrl = lookup_one_len("cgroup.controllers",
-				      cgroup2_path.dentry,
-				      strlen("cgroup.controllers"));
-		if (!IS_ERR(ctrl) && ctrl->d_inode) {
+		/*
+		 * Detect cgroup v2 by checking for cgroup.controllers at
+		 * the mount root. Use kern_path on the full path rather
+		 * than lookup_one_len(), which was removed in newer
+		 * kernels (renamed to lookup_one / folded into kern_path).
+		 */
+		struct path ctrl_path;
+
+		if (kern_path("/sys/fs/cgroup/cgroup.controllers",
+			      LOOKUP_NO_SYMLINKS, &ctrl_path) == 0) {
 			uck_cgroup_v2_available = true;
 			uck_cgroup_dir = kmalloc(strlen(uck_cgroup_path) + 2,
 						 GFP_KERNEL);
@@ -404,9 +409,8 @@ int uck_cgroup_init(void)
 				if (uck_cgroup_dir[strlen(uck_cgroup_dir) - 1] != '/')
 					strcat(uck_cgroup_dir, "/");
 			}
+			path_put(&ctrl_path);
 		}
-		if (!IS_ERR(ctrl))
-			dput(ctrl);
 		path_put(&cgroup2_path);
 	}
 
