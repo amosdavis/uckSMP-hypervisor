@@ -45,6 +45,11 @@ func initNetworkingSteps(ctx *godog.ScenarioContext) {
 }
 
 func (sc *networkingContext) opsWorkThroughProxy() error {
+	if !helpers.NetdAvailable() {
+		// In-kernel crypto provider architectures do not ship uck_netd;
+		// the userspace-proxy scenario does not apply.
+		return godog.ErrSkip
+	}
 	if err := helpers.EnsureNetdRunning(); err != nil {
 		return err
 	}
