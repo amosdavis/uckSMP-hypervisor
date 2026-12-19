@@ -35,7 +35,7 @@
  * themselves; when it names a cgroup that already exists, we simply read
  * from it instead of creating anything.
  */
-static char uck_cgroup_path[PATH_MAX] = UCK_CGROUP_DEFAULT_PATH;
+static char *uck_cgroup_path = UCK_CGROUP_DEFAULT_PATH;
 
 module_param_named(cgroup_path, uck_cgroup_path, charp, 0644);
 MODULE_PARM_DESC(cgroup_path,
