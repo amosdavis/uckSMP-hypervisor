@@ -79,6 +79,11 @@ func (sc *securityContext) aNodeIsConfiguredWithTLSEnabled() error {
 	if !strings.Contains(cfg, "tls_enabled:") {
 		return fmt.Errorf("/proc/uck/config missing tls_enabled")
 	}
+	if !helpers.NetdAvailable() {
+		// In-kernel crypto provider architectures do not ship uck_netd;
+		// the userspace-proxy TLS scenario does not apply.
+		return godog.ErrSkip
+	}
 	return helpers.EnsureNetdRunning()
 }
 

@@ -32,6 +32,12 @@
 
 #include "uck_internal.h"
 
+/* Maximum pages accepted in a single migration. Bounds the pages array so
+ * `pages_capacity * 2` growth cannot overflow int, and caps memory use.
+ * 1M pages = 4 GiB of page payload, far beyond any realistic migrated
+ * address space. */
+#define UCK_MIGRATE_MAX_PAGES  (1024 * 1024)
+
 /* Temporary storage for incoming migration data */
 struct uck_incoming_proc {
 	struct uck_proc_state_hdr hdr;
@@ -247,10 +253,27 @@ void uck_handle_proc_state(struct socket *client, struct uck_msg_hdr *hdr)
 					crc_err = true;
 					break;
 				}
-				/* Grow pages array if needed */
+				/* Grow pages array if needed. Guard against int
+				 * overflow in pages_capacity * 2 (capacity could reach
+				 * INT_MAX/2 after many doublings) and cap at
+				 * UCK_MIGRATE_MAX_PAGES to bound memory. */
 				if (inc->nr_pages >= inc->pages_capacity) {
-					int new_cap = inc->pages_capacity * 2;
+					int new_cap;
 					void *new_arr;
+
+					if (inc->pages_capacity > UCK_MIGRATE_MAX_PAGES / 2) {
+						char discard[PAGE_SIZE];
+
+						pr_err("uck: migrate: pages array at maximum "
+						       "(%d), dropping page\n",
+						       inc->pages_capacity);
+						/* Drain this page's payload so the
+						 * message stream stays framed */
+						uck_sock_recv(client, discard, PAGE_SIZE);
+						inc->nr_pages++;
+						continue;
+					}
+					new_cap = inc->pages_capacity * 2;
 					new_arr = kvmalloc_array(new_cap,
 								 sizeof(inc->pages[0]),
 								 GFP_KERNEL);

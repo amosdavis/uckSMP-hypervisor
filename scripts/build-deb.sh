@@ -49,8 +49,9 @@ cp "${SRCDIR}"/uck_main.c "${SRCDIR}"/uck_region.c "${SRCDIR}"/uck_page.c \
    "${SRCDIR}"/uck_exec.c "${SRCDIR}"/uck_hyper.c "${SRCDIR}"/uck_batch.c \
    "${SRCDIR}"/uck_futex.c "${SRCDIR}"/uck_cgroup.c "${SRCDIR}"/uck_rdma.c \
    "${SRCDIR}"/uck_join.c "${SRCDIR}"/uck_audit.c "${SRCDIR}"/uck_ratelimit.c \
-   "${SRCDIR}"/uck_quorum.c "${SRCDIR}"/uck_memctl.c "${SRCDIR}"/uck_subsys.c \
-   "${SRCDIR}"/uck_subsys.h "${SRCDIR}"/uck.h "${SRCDIR}"/uck_internal.h \
+   "${SRCDIR}"/uck_quorum.c "${SRCDIR}"/uck_memctl.c \
+   "${SRCDIR}"/uck_subsys.c "${SRCDIR}"/uck_subsys.h \
+   "${SRCDIR}"/uck.h "${SRCDIR}"/uck_internal.h \
    "${SRCDIR}"/uck_version.h "${SRCDIR}"/VERSION \
    "${SRCDIR}"/Kbuild "${SRCDIR}"/Makefile \
    "${DKMS_DIR}/usr/src/${DKMS_SRC}/"
@@ -114,14 +115,20 @@ TOOLS_DIR="${BUILDDIR}/${TOOLS_PKG}"
 
 mkdir -p "${TOOLS_DIR}/DEBIAN"
 mkdir -p "${TOOLS_DIR}/usr/sbin"
+mkdir -p "${TOOLS_DIR}/lib/systemd/system"
 
 # Build userspace tools.  The tool list comes from the Makefile so that this
 # script and `make install` can never drift apart again - they used to, and the
-# package was missing uck_execd, uck_netd and uck_test.
+# package was missing uck_execd and uck_test.
 make -C "${SRCDIR}" tools
 for tool in $(make -C "${SRCDIR}" -s print-tools 2>/dev/null || \
-              echo uckd uckctl uck_smp uck_run uck_test uck_restore uck_execd uck_netd); do
+              echo uckd uckctl uck_smp uck_run uck_test uck_restore uck_execd); do
     install -m 755 "${SRCDIR}/${tool}" "${TOOLS_DIR}/usr/sbin/${tool}"
+done
+
+# systemd units
+for unit in uckd.service uck_execd.service; do
+    install -m 644 "${SRCDIR}/debian/${unit}" "${TOOLS_DIR}/lib/systemd/system/${unit}"
 done
 
 cat > "${TOOLS_DIR}/DEBIAN/control" <<EOF
@@ -130,7 +137,7 @@ Version: ${VERSION}
 Architecture: amd64
 Maintainer: Amos Davis <amosdavis@users.noreply.github.com>
 Depends: libc6
-Recommends: ucksmp-dkms
+Recommends: ucksmp-dkms, pool
 Section: admin
 Priority: optional
 Homepage: https://github.com/amosdavis/uckSMP-hypervisor
@@ -143,7 +150,6 @@ Description: UCK SMP Hypervisor - userspace tools
   - uck_test: shared memory test tool
   - uck_restore: process restore stub for migrated processes
   - uck_execd: privilege-separated execution daemon
-  - uck_netd: authenticated networking proxy daemon
 EOF
 
 dpkg-deb --build --root-owner-group "${TOOLS_DIR}"

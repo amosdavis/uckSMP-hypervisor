@@ -26,11 +26,13 @@ module_param_named(heartbeat_interval_ms, uck_hb_interval_ms, uint, 0644);
 MODULE_PARM_DESC(heartbeat_interval_ms,
 		 "Heartbeat interval in milliseconds (default 2000)");
 
-/* Cluster-wide shared secret for heartbeat HMAC (set via module param) */
-static char uck_cluster_secret[64] = "uck-default-secret-change-me";
+/* Cluster-wide shared secret for heartbeat HMAC (set via module param).
+ * Also used for TLS key derivation in uck_net.c (declared extern in
+ * uck_internal.h). */
+char uck_cluster_secret[64] = "uck-default-secret-change-me";
 module_param_string(cluster_secret, uck_cluster_secret,
 		    sizeof(uck_cluster_secret), 0600);
-MODULE_PARM_DESC(cluster_secret, "Shared secret for heartbeat HMAC");
+MODULE_PARM_DESC(cluster_secret, "Shared secret for heartbeat HMAC and TLS keys");
 
 void uck_compute_hmac(const void *data, size_t len, u8 *out_hmac)
 {
@@ -158,10 +160,16 @@ static int uck_heartbeat_thread(void *data)
 							 sizeof(uck_state.local_cgroup_stats));
 			}
 
-			/* Adaptive heartbeat failure detection */
+			/* Adaptive heartbeat failure detection.
+			 * A node is considered alive only if we have actually
+			 * received a heartbeat from it (last_heartbeat_received
+			 * is set). Missing our own transmit is not a failure;
+			 * missing their inbound heartbeats is.
+			 */
 			if (node->alive &&
+			    node->last_heartbeat_received &&
 			    time_after(jiffies,
-				       node->last_heartbeat +
+				       node->last_heartbeat_received +
 				       msecs_to_jiffies(interval))) {
 				node->missed_heartbeats++;
 				if (node->missed_heartbeats == 1) {
@@ -255,7 +263,7 @@ void uck_handle_heartbeat(struct socket *client, struct uck_msg_hdr *hdr)
 			bool was_alive = uck_state.nodes[i].alive;
 
 			uck_state.nodes[i].stats = stats;
-			uck_state.nodes[i].last_heartbeat = jiffies;
+			uck_state.nodes[i].last_heartbeat_received = jiffies;
 			uck_state.nodes[i].alive = true;
 			uck_state.nodes[i].missed_heartbeats = 0;
 			uck_state.nodes[i].suspect = false;
@@ -333,7 +341,7 @@ int uck_force_node_state(struct uck_node_info *info)
 				dst->sock = src->sock;
 				dst->connected = src->connected;
 				dst->stats = src->stats;
-				dst->last_heartbeat = src->last_heartbeat;
+				dst->last_heartbeat_received = src->last_heartbeat_received;
 				dst->alive = src->alive;
 				dst->missed_heartbeats = src->missed_heartbeats;
 				dst->cpu_features = src->cpu_features;
@@ -352,7 +360,7 @@ int uck_force_node_state(struct uck_node_info *info)
 			uck_state.nodes[j].missed_heartbeats = 0;
 			uck_state.nodes[j].cpu_features = 0;
 			uck_state.nodes[j].cpu_features_known = false;
-			uck_state.nodes[j].last_heartbeat = 0;
+			uck_state.nodes[j].last_heartbeat_received = 0;
 			memset(&uck_state.nodes[j].stats, 0,
 			       sizeof(uck_state.nodes[j].stats));
 			memset(&uck_state.nodes[j].cgroup_stats, 0,
@@ -401,7 +409,7 @@ int uck_force_node_state(struct uck_node_info *info)
 		node->alive = true;
 		node->suspect = false;
 		node->missed_heartbeats = 0;
-		node->last_heartbeat = jiffies;
+		node->last_heartbeat_received = jiffies;
 		if (!(info->flags & UCK_NODE_FLAG_NO_AVX)) {
 			node->cpu_features = (u32)uck_state.local_cpu_features;
 			node->cpu_features_known = true;

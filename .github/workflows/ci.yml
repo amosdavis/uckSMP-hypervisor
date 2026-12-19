@@ -42,7 +42,6 @@ jobs:
             uck_test
             uck_restore
             uck_execd
-            uck_netd
 
   test-bdd:
     name: Build and vet BDD test suite
@@ -132,12 +131,11 @@ jobs:
       - name: Install userspace tools and load uck.ko
         run: |
           sudo install -d -m 0700 /run/uck
-          for tool in uckd uckctl uck_smp uck_run uck_test uck_restore uck_execd uck_netd; do
+          for tool in uckd uckctl uck_smp uck_run uck_test uck_restore uck_execd; do
             sudo install -m 0755 "${tool}" "/usr/sbin/${tool}"
           done
           sudo insmod uck.ko
           sudo /usr/sbin/uck_execd >/tmp/uck_execd.log 2>&1 &
-          sudo /usr/sbin/uck_netd --listen 9998 --backend 127.0.0.1:9999 --daemon
           sleep 1
 
       - name: Run Godog BDD suite
@@ -158,7 +156,6 @@ jobs:
           echo "=== dmesg (uck) ==="
           sudo dmesg | grep -i uck | tail -n 120 || true
           sudo pkill -x uck_execd || true
-          sudo pkill -x uck_netd || true
           sudo rmmod uck || true
 
   build-packages:

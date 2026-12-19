@@ -34,32 +34,26 @@ override_dh_auto_install:
 	install -m 755 uck_test debian/ucksmp-tools/usr/sbin/uck_test
 	install -m 755 uck_restore debian/ucksmp-tools/usr/sbin/uck_restore
 	install -m 755 uck_execd debian/ucksmp-tools/usr/sbin/uck_execd
-	install -m 755 uck_netd debian/ucksmp-tools/usr/sbin/uck_netd
 	# systemd units — plain .service files, no templates
 	install -d debian/ucksmp-tools/lib/systemd/system
 	install -m 644 packaging/systemd/uckd.service \
 	   debian/ucksmp-tools/lib/systemd/system/uckd.service
 	install -m 644 packaging/systemd/uck-execd.service \
 	   debian/ucksmp-tools/lib/systemd/system/uck-execd.service
-	install -m 644 packaging/systemd/uck-netd.service \
-	   debian/ucksmp-tools/lib/systemd/system/uck-netd.service
 	# Environment files for the units.  They live under /etc, so dpkg
 	# records them as conffiles automatically and an upgrade will not
 	# clobber a site's node IDs.
 	install -d debian/ucksmp-tools/etc/default
 	install -m 644 packaging/systemd/uckd.defaults \
 	   debian/ucksmp-tools/etc/default/uckd
-	install -m 644 packaging/systemd/uck-netd.defaults \
-	   debian/ucksmp-tools/etc/default/uck-netd
 	# Conffile list.  Debian only asks the "is this a conffile" question for
 	# files dh_install knows about, and an explicit list is also what makes
 	# the intent legible in the .deb.
 	printf '%s\n' \
 	  /etc/default/uckd \
-	  /etc/default/uck-netd \
 	  >> debian/ucksmp-tools.substvars
-	# Man pages.  uck_execd and uck_netd have no page of their own; they
-	# are documented in uck_smp(1) alongside the other helper programs.
+	# Man pages.  uck_execd has no page of its own; it is documented in
+	# uck_smp(1) alongside the other helper programs.
 	# Compressed with dh_compress later, so install them uncompressed.
 	install -d debian/ucksmp-tools/usr/share/man/man1
 	install -d debian/ucksmp-tools/usr/share/man/man4
@@ -74,7 +68,7 @@ override_dh_auto_install:
 	   debian/ucksmp-tools/usr/share/man/man8/uckctl.8
 
 override_dh_auto_clean:
-	rm -f uckd uck_test uckctl uck_restore uck_run uck_smp uck_execd uck_netd
+	rm -f uckd uck_test uckctl uck_restore uck_run uck_smp uck_execd
 
 override_dh_dkms:
 	dh_dkms -pucksmp-dkms -V $(VERSION)

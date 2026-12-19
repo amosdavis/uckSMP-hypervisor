@@ -102,6 +102,34 @@ static int cmd_migrate(int argc, char *argv[])
 	return 0;
 }
 
+static int cmd_drain(int argc, char *argv[])
+{
+	int fd;
+	struct uck_node_info info;
+
+	if (argc < 3) {
+		fprintf(stderr, "Usage: uckctl drain <node_id>\n");
+		return 1;
+	}
+
+	memset(&info, 0, sizeof(info));
+	info.node_id = (unsigned)atoi(argv[2]);
+
+	fd = open_uck();
+	if (fd < 0)
+		return 1;
+
+	if (ioctl(fd, UCK_IOC_NODE_DRAIN, &info) < 0) {
+		perror("ioctl UCK_IOC_NODE_DRAIN");
+		close(fd);
+		return 1;
+	}
+
+	printf("Node %u drained successfully.\n", info.node_id);
+	close(fd);
+	return 0;
+}
+
 /*
  * Dump one /proc/uck/<name> file verbatim.  Shared by every subcommand that
  * is a thin passthrough, so a missing/empty entry gives the same error text
@@ -224,6 +252,7 @@ static void usage(void)
 		"                         migrations config; default all)\n"
 		"  exec <command...>     Execute command on cluster\n"
 		"  migrate <pid> <node>  Migrate process to node\n"
+		"  drain <node_id>       Drain a node (migrate pages/jobs off it)\n"
 		"  version               Print version\n"
 		"\n"
 		"Any other /proc/uck entry is readable with:\n"
@@ -249,6 +278,8 @@ int main(int argc, char *argv[])
 		return cmd_exec(argc, argv);
 	else if (strcmp(argv[1], "migrate") == 0)
 		return cmd_migrate(argc, argv);
+	else if (strcmp(argv[1], "drain") == 0)
+		return cmd_drain(argc, argv);
 	else if (strcmp(argv[1], "version") == 0 ||
 		 strcmp(argv[1], "--version") == 0 ||
 		 strcmp(argv[1], "-v") == 0) {

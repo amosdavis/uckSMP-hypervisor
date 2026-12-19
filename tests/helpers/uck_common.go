@@ -394,6 +394,17 @@ func EnsureClusterInitialized() error {
 	return WaitForPort("127.0.0.1", UCK_PORT_DEFAULT, 2*time.Second)
 }
 
+// NetdAvailable reports whether the uck_netd userspace TLS proxy is present
+// and reachable. Architectures that use in-kernel crypto providers (the
+// encrypt_traffic/encrypt_provider module params) do not ship uck_netd, so
+// BDD scenarios that exercise the userspace proxy skip when it is absent.
+func NetdAvailable() bool {
+	if err := WaitForPort("127.0.0.1", UCK_NETD_PORT, 200*time.Millisecond); err == nil {
+		return true
+	}
+	return FindTool("uck_netd") != ""
+}
+
 func EnsureNetdRunning() error {
 	if err := WaitForPort("127.0.0.1", UCK_NETD_PORT, 200*time.Millisecond); err == nil {
 		return nil

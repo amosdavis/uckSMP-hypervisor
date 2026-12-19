@@ -92,7 +92,7 @@ void uck_handle_node_announce(struct socket *client, struct uck_msg_hdr *hdr)
 			uck_state.nodes[i].alive = true;
 			uck_state.nodes[i].missed_heartbeats = 0;
 			uck_state.nodes[i].suspect = false;
-			uck_state.nodes[i].last_heartbeat = jiffies;
+			uck_state.nodes[i].last_heartbeat_received = jiffies;
 			break;
 		}
 	}
@@ -105,7 +105,7 @@ void uck_handle_node_announce(struct socket *client, struct uck_msg_hdr *hdr)
 			uck_state.nodes[idx].alive = true;
 			uck_state.nodes[idx].missed_heartbeats = 0;
 			uck_state.nodes[idx].suspect = false;
-			uck_state.nodes[idx].last_heartbeat = jiffies;
+			uck_state.nodes[idx].last_heartbeat_received = jiffies;
 		}
 	}
 	mutex_unlock(&uck_state.lock);
@@ -307,5 +307,80 @@ int uck_node_leave_graceful(void)
 	msleep(200);
 
 	pr_info("uck: graceful leave complete\n");
+	return 0;
+}
+
+/*
+ * uck_drain_node - Mark a node as draining and begin evacuating its pages.
+ *
+ * Marks the node (remote or local) as draining, invalidates pages it owns so
+ * they are re-fetched from their true owners, and prevents new jobs from being
+ * scheduled on it. The load balancer and exec path skip draining nodes.
+ *
+ * Returns 0 when the drain is initiated, -EINPROGRESS if already draining,
+ * -EINVAL if the node is not known.
+ */
+int uck_drain_node(u32 node_id)
+{
+	struct uck_remote_node *node = NULL;
+	int i;
+
+	mutex_lock(&uck_state.lock);
+
+	/* If draining the local node, set the state flag */
+	if (uck_state.local_node.node_id == node_id) {
+		if (uck_state.draining) {
+			mutex_unlock(&uck_state.lock);
+			return -EINPROGRESS;
+		}
+		uck_state.draining = true;
+		pr_info("uck: local node %u is now draining\n", node_id);
+		mutex_unlock(&uck_state.lock);
+		return 0;
+	}
+
+	/* Find the remote node */
+	for (i = 0; i < uck_state.num_nodes; i++) {
+		if (uck_state.nodes[i].info.node_id == node_id) {
+			node = &uck_state.nodes[i];
+			break;
+		}
+	}
+
+	if (!node) {
+		mutex_unlock(&uck_state.lock);
+		return -EINVAL;
+	}
+
+	if (node->draining) {
+		mutex_unlock(&uck_state.lock);
+		return -EINPROGRESS;
+	}
+
+	node->draining = true;
+
+	/* Invalidate pages owned by the draining node so they get re-fetched */
+	for (i = 0; i < uck_state.num_regions; i++) {
+		struct uck_region *region = &uck_state.regions[i];
+		struct rb_node *n;
+
+		if (!region->active)
+			continue;
+		if (region->info.owner_node != node_id)
+			continue;
+
+		mutex_lock(&region->lock);
+		for (n = rb_first(&region->pages); n; n = rb_next(n)) {
+			struct uck_page_entry *entry =
+				container_of(n, struct uck_page_entry, rb_node);
+			if (entry->owner_node == node_id)
+				atomic_set(&entry->state, UCK_PAGE_INVALID);
+		}
+		mutex_unlock(&region->lock);
+	}
+
+	mutex_unlock(&uck_state.lock);
+
+	pr_info("uck: node %u is now draining, owned pages invalidated\n", node_id);
 	return 0;
 }

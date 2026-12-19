@@ -76,6 +76,11 @@ func findKernelModule() string {
 }
 
 func (sc *architectureContext) splitArchDeployed() error {
+	if !helpers.NetdAvailable() {
+		// In-kernel crypto provider architectures do not ship uck_netd;
+		// the userspace-proxy split scenario does not apply.
+		return godog.ErrSkip
+	}
 	if err := helpers.EnsureNetdRunning(); err != nil {
 		return err
 	}
@@ -86,6 +91,11 @@ func (sc *architectureContext) splitArchDeployed() error {
 }
 
 func (sc *architectureContext) allFuncWorksThroughSplit() error {
+	if !helpers.NetdAvailable() {
+		// In-kernel crypto provider architectures do not ship uck_netd;
+		// the userspace-proxy split scenario does not apply.
+		return godog.ErrSkip
+	}
 	// 1. Remote exec via uck_execd
 	marker := "/tmp/uck_split_exec_ok"
 	os.Remove(marker)

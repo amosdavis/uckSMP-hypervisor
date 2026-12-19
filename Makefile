@@ -63,7 +63,7 @@ VERSION_HEADER := uck_version.h
 .DEFAULT_GOAL := all
 
 .PHONY: all clean distclean install uninstall tools test version print-tools help \
-        uckd uck_execd uck_netd uck_test uckctl uck_restore uck_run uck_smp
+        uckd uck_execd uck_test uckctl uck_restore uck_run uck_smp
 
 help:
 	@echo "UCK SMP Hypervisor $(VERSION)"
@@ -89,7 +89,7 @@ print-tools:
 all: tools
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
 
-tools: uckd uck_test uckctl uck_restore uck_run uck_smp uck_execd uck_netd
+tools: uckd uck_test uckctl uck_restore uck_run uck_smp uck_execd
 
 # Regenerated only when VERSION is newer, and written atomically so the tools
 # are not relinked on every build.
@@ -105,9 +105,6 @@ uckd: uckd.c uck.h $(VERSION_HEADER)
 
 uck_execd: uck_execd.c uck.h $(VERSION_HEADER)
 	$(CC) $(CFLAGS) -o uck_execd uck_execd.c
-
-uck_netd: uck_netd.c uck.h $(VERSION_HEADER)
-	$(CC) $(CFLAGS) -o uck_netd uck_netd.c
 
 uck_test: uck_test.c uck.h $(VERSION_HEADER)
 	$(CC) $(CFLAGS) -o uck_test uck_test.c
@@ -130,12 +127,12 @@ test:
 # --- Install / uninstall ---------------------------------------------------
 # One list, used by both `make install` and `make uninstall`.  It used to be
 # duplicated here and in scripts/build-deb.sh, and the two had drifted (the
-# script installed five of the eight tools, leaving uck_execd, uck_netd and
-# uck_test out of the package).
-UCK_TOOLS := uckd uckctl uck_smp uck_run uck_test uck_restore uck_execd uck_netd
+# script installed five of the eight tools, leaving uck_execd and uck_test out
+# of the package).
+UCK_TOOLS := uckd uckctl uck_smp uck_run uck_test uck_restore uck_execd
 MODULE_DIR := lib/modules/$(KVER)/extra
 
-install:
+install: all
 ifdef DESTDIR
 	install -D -m 644 uck.ko $(DESTDIR)/$(MODULE_DIR)/uck.ko
 	@for tool in $(UCK_TOOLS); do \

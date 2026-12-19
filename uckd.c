@@ -16,6 +16,15 @@
  *        --remote 1:10.4.4.100:9999 \
  *        --join-region 1:67108864:1
  *
+ * Config file (/etc/uckd.conf or --config PATH):
+ *   [node]      id=1 ip=10.4.4.100 port=9999
+ *   [remotes]   2=10.4.4.101:9999
+ *   [regions]   create=1:67108864
+ *               join=1:67108864:1
+ *
+ * Command-line arguments override config file values.
+ * With no remote nodes configured, uckd runs in single-node mode.
+ *
  * Under systemd the unit passes -f/--foreground so journald owns stdout
  * (see packaging/systemd/uckd.service) and SIGTERM/SIGINT produce a
  * graceful UCK_IOC_NODE_LEAVE instead of a default-kill.
@@ -73,6 +82,7 @@ static void usage(const char *prog)
 		"  --join-region ID:SIZE:OWNER\n"
 		"                       Join a remote region\n"
 		"  --daemon             Run in background\n"
+		"  --config PATH        Read config from PATH (default /etc/uckd.conf)\n"
 		"  -f, --foreground     Stay in the foreground (default under\n"
 		"                       systemd; keeps stdout/stderr on the\n"
 		"                       journal and installs SIGTERM handling)\n"
@@ -93,6 +103,117 @@ static int parse_remote(const char *s, struct uck_node_info *info)
 	return 0;
 }
 
+static char *trim(char *s)
+{
+	char *end;
+	while (*s && (*s == ' ' || *s == '\t')) s++;
+	end = s + strlen(s) - 1;
+	while (end > s && (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r'))
+		*end-- = '\0';
+	return s;
+}
+
+/*
+ * Parse a simple INI-style config file. A missing file is not fatal.
+ * This fills in defaults; command-line arguments parsed afterwards override
+ * scalar values and append to the remote/region lists.
+ */
+struct uck_region_cfg {
+	struct uck_region_info info;
+	int is_create; /* 1=create, 0=join */
+};
+
+static int parse_config(const char *path,
+                        int *node_id, char **ip_str, int *port,
+                        struct uck_node_info *remotes, int *num_remotes,
+                        struct uck_region_cfg *regions,
+                        int *num_regions)
+{
+	FILE *f = fopen(path, "r");
+	if (!f) {
+		if (errno != ENOENT)
+			perror("uckd: failed to open config file");
+		return 0;
+	}
+
+	char line[256];
+	char section[64] = "";
+
+	while (fgets(line, sizeof(line), f)) {
+		char *p = trim(line);
+		if (*p == '\0' || *p == '#' || *p == ';')
+			continue;
+
+		if (*p == '[') {
+			char *close = strchr(p, ']');
+			if (close) {
+				*close = '\0';
+				strncpy(section, p + 1, sizeof(section) - 1);
+				section[sizeof(section) - 1] = '\0';
+			}
+			continue;
+		}
+
+		char *eq = strchr(p, '=');
+		if (!eq)
+			continue;
+		*eq = '\0';
+		char *key = trim(p);
+		char *val = trim(eq + 1);
+		if (*key == '\0' || *val == '\0')
+			continue;
+
+		if (strcmp(section, "node") == 0) {
+			if (strcmp(key, "id") == 0)
+				*node_id = atoi(val);
+			else if (strcmp(key, "ip") == 0) {
+				free(*ip_str);
+				*ip_str = strdup(val);
+			} else if (strcmp(key, "port") == 0)
+				*port = atoi(val);
+		} else if (strcmp(section, "remotes") == 0) {
+			if (*num_remotes >= UCK_MAX_NODES) {
+				fprintf(stderr, "uckd: too many remotes in config\n");
+				continue;
+			}
+			if (parse_remote(val, &remotes[*num_remotes]) == 0)
+				(*num_remotes)++;
+			else
+				fprintf(stderr, "uckd: bad remote in config: %s\n", val);
+		} else if (strcmp(section, "regions") == 0) {
+			if (*num_regions >= UCK_MAX_REGIONS) {
+				fprintf(stderr, "uckd: too many regions in config\n");
+				continue;
+			}
+			if (strcmp(key, "create") == 0) {
+				unsigned long long rid, sz;
+				if (sscanf(val, "%llu:%llu", &rid, &sz) == 2) {
+					regions[*num_regions].info.region_id = rid;
+					regions[*num_regions].info.size = sz;
+					regions[*num_regions].info.owner_node = (unsigned int)*node_id;
+					regions[*num_regions].is_create = 1;
+					(*num_regions)++;
+				} else
+					fprintf(stderr, "uckd: bad create region in config: %s\n", val);
+			} else if (strcmp(key, "join") == 0) {
+				unsigned long long rid, sz;
+				unsigned int owner;
+				if (sscanf(val, "%llu:%llu:%u", &rid, &sz, &owner) == 3) {
+					regions[*num_regions].info.region_id = rid;
+					regions[*num_regions].info.size = sz;
+					regions[*num_regions].info.owner_node = owner;
+					regions[*num_regions].is_create = 0;
+					(*num_regions)++;
+				} else
+					fprintf(stderr, "uckd: bad join region in config: %s\n", val);
+			}
+		}
+	}
+
+	fclose(f);
+	return 0;
+}
+
 int main(int argc, char *argv[])
 {
 	int ret;
@@ -100,15 +221,30 @@ int main(int argc, char *argv[])
 	char *ip_str = NULL;
 	int port = 9999;
 	int daemon_mode = 0;
+	char *config_path = NULL;
 
 	struct uck_node_info remotes[UCK_MAX_NODES];
 	int num_remotes = 0;
 
-	struct {
-		struct uck_region_info info;
-		int is_create; /* 1=create, 0=join */
-	} regions[UCK_MAX_REGIONS];
+	struct uck_region_cfg regions[UCK_MAX_REGIONS];
 	int num_regions = 0;
+
+	/* Locate --config first so config defaults load before CLI overrides. */
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+			config_path = argv[i + 1];
+			break;
+		}
+		if (strncmp(argv[i], "--config=", 9) == 0) {
+			config_path = argv[i] + 9;
+			break;
+		}
+	}
+
+	/* Load config file defaults (/etc/uckd.conf unless --config given). */
+	parse_config(config_path ? config_path : "/etc/uckd.conf",
+		     &node_id, &ip_str, &port,
+		     remotes, &num_remotes, regions, &num_regions);
 
 	static struct option long_opts[] = {
 		{"node-id",       required_argument, 0, 'n'},
@@ -118,6 +254,7 @@ int main(int argc, char *argv[])
 		{"create-region", required_argument, 0, 'c'},
 		{"join-region",   required_argument, 0, 'j'},
 		{"daemon",        no_argument,       0, 'd'},
+		{"config",        required_argument, 0, 'C'},
 		{"foreground",    no_argument,       0, 'f'},
 		{"version",       no_argument,       0, 'v'},
 		{"help",          no_argument,       0, 'h'},
@@ -125,13 +262,14 @@ int main(int argc, char *argv[])
 	};
 
 	int opt;
-	while ((opt = getopt_long(argc, argv, "n:i:p:r:c:j:dfvh",
+	while ((opt = getopt_long(argc, argv, "n:i:p:r:c:j:dfvhC:",
 				  long_opts, NULL)) != -1) {
 		switch (opt) {
 		case 'n':
 			node_id = atoi(optarg);
 			break;
 		case 'i':
+			free(ip_str);
 			ip_str = optarg;
 			break;
 		case 'p':
@@ -187,6 +325,9 @@ int main(int argc, char *argv[])
 		case 'd':
 			daemon_mode = 1;
 			break;
+		case 'C':
+			/* config file already loaded before CLI overrides */
+			break;
 		case 'f':
 			/*
 			 * Foreground: no daemon(2).  This is what
@@ -225,10 +366,8 @@ int main(int argc, char *argv[])
 			node_id, UCK_MAX_NODES - 1);
 		return 1;
 	}
-	if (num_remotes < 1) {
-		fprintf(stderr, "uckd: need at least 1 remote node (got %d)\n",
-			num_remotes);
-		return 1;
+	if (num_remotes == 0) {
+		fprintf(stderr, "uckd: no remote nodes configured; running in single-node mode\n");
 	}
 
 	/* Create /run/uck/ directory for secure state files */

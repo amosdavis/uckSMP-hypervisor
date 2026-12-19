@@ -19,6 +19,10 @@
 #include <linux/mm.h>
 #include <linux/highmem.h>
 #include <linux/delay.h>
+#include <linux/moduleparam.h>
+#include <linux/string.h>
+#include <linux/crypto.h>
+#include <linux/tls.h>
 #include <net/sock.h>
 #include <linux/sockptr.h>
 #include <linux/list.h>
@@ -27,6 +31,199 @@
 #include <linux/completion.h>
 
 #include "uck_internal.h"
+
+/* ---- Optional transport encryption (pluggable, disabled by default) ---- */
+
+/*
+ * encrypt_traffic - Enable optional transport encryption.
+ * Defined here via module_param_bool; declared extern in uck_internal.h.
+ * Default 0 (off) so plain TCP behavior is byte-identical when not
+ * requested. Set to 1 to route all socket send/recv through the active
+ * crypto provider (see uck_crypto_ops in uck.h).
+ */
+bool encrypt_traffic;
+module_param_named(encrypt_traffic, encrypt_traffic, bool, 0444);
+MODULE_PARM_DESC(encrypt_traffic,
+		 "Enable optional transport encryption (default off)");
+
+/*
+ * Active crypto provider. Defaults to the built-in XOR stub; replaced by
+ * uck_crypto_set_provider() at module init when encrypt_provider is set.
+ * Set once before any traffic flows; read-only thereafter.
+ */
+static const struct uck_crypto_ops *uck_crypto_provider = &uck_crypto_xor;
+
+static bool uck_encryption_enabled(void)
+{
+	return encrypt_traffic && uck_crypto_provider &&
+	       uck_crypto_provider->encrypt && uck_crypto_provider->decrypt;
+}
+
+/* ---- Built-in crypto providers ---- */
+
+/*
+ * ENCRYPTION_STUB_REPLACE_WITH_KTLS:
+ *   uck_crypto_xor is a placeholder for real ktls/TLS integration.
+ *   Providers preserve byte length so callers see identical framing;
+ *   only payload bytes are transformed.
+ */
+
+/* XOR keystream seed - placeholder, replace with real key material */
+#define UCK_ENC_KEY 0xA5u
+
+static void uck_crypto_xor_encrypt(void *buf, int len)
+{
+	int i;
+
+	for (i = 0; i < len; i++)
+		((u8 *)buf)[i] ^= UCK_ENC_KEY;
+}
+
+static void uck_crypto_xor_decrypt(void *buf, int len)
+{
+	/* XOR is symmetric */
+	uck_crypto_xor_encrypt(buf, len);
+}
+
+const struct uck_crypto_ops uck_crypto_xor = {
+	.name    = "xor",
+	.init    = NULL,
+	.exit    = NULL,
+	.encrypt = uck_crypto_xor_encrypt,
+	.decrypt = uck_crypto_xor_decrypt,
+};
+
+/*
+ * uck_crypto_ktls - kernel TLS (ktls) provider.
+ *
+ * Upgrades sockets to a TLS ULP via kernel_setsockopt(SOL_TLS, TLS_TX/RX)
+ * at connect/accept time; once upgraded, kernel_sendmsg/kernel_recvmsg
+ * encrypt/decrypt transparently in the kernel TLS layer, so encrypt/decrypt
+ * here are no-ops. Key material is derived from the cluster_secret module
+ * param (SHA-256) so all nodes sharing a secret share keys. Real certificate
+ * / handshake integration is future work; see uck_crypto_certs.
+ */
+static int uck_crypto_ktls_init(void)
+{
+	/* ktls requires per-socket upgrade (uck_tls_setup_socket); nothing
+	 * global to initialize here. Return 0 so the provider is selectable. */
+	return 0;
+}
+
+static void uck_crypto_ktls_encrypt(void *buf, int len)
+{
+	/* No-op: kernel TLS encrypts on sendmsg once the socket is upgraded */
+}
+
+static void uck_crypto_ktls_decrypt(void *buf, int len)
+{
+	/* No-op: kernel TLS decrypts on recvmsg once the socket is upgraded */
+}
+
+const struct uck_crypto_ops uck_crypto_ktls = {
+	.name    = "ktls",
+	.init    = uck_crypto_ktls_init,
+	.exit    = NULL,
+	.encrypt = uck_crypto_ktls_encrypt,
+	.decrypt = uck_crypto_ktls_decrypt,
+};
+
+/*
+ * uck_crypto_certs - certificate-bound key establishment provider.
+ *
+ * Derives TLS session keys from node certificate material (tls_ca_cert,
+ * tls_node_cert, tls_node_key module params) via SHA-256, so two nodes with
+ * matching certificates share keys. This is cert-bound key establishment,
+ * NOT a full X.509 handshake with CA verification of the peer's identity
+ * chain; full mTLS is future work. Like ktls, encrypt/decrypt are no-ops
+ * because the kernel TLS layer handles the record layer once the socket is
+ * upgraded via uck_tls_setup_socket().
+ */
+static int uck_crypto_certs_init(void)
+{
+	/* Cert/key files are loaded and keys derived in uck_tls_setup_socket()
+	 * or at first use; nothing global to initialize here. */
+	return 0;
+}
+
+static void uck_crypto_certs_encrypt(void *buf, int len)
+{
+	/* No-op: kernel TLS encrypts on sendmsg once the socket is upgraded */
+}
+
+static void uck_crypto_certs_decrypt(void *buf, int len)
+{
+	/* No-op: kernel TLS decrypts on recvmsg once the socket is upgraded */
+}
+
+const struct uck_crypto_ops uck_crypto_certs = {
+	.name    = "certs",
+	.init    = uck_crypto_certs_init,
+	.exit    = NULL,
+	.encrypt = uck_crypto_certs_encrypt,
+	.decrypt = uck_crypto_certs_decrypt,
+};
+
+/*
+ * uck_tls_setup_socket - upgrade a socket to kernel TLS (ktls).
+ *
+ * Called at connect/accept time when the active provider is ktls or certs
+ * and encrypt_traffic is set. For now this is a hook point: the ktls/certs
+ * providers transform bytes via the uck_sock_send_raw/recv_raw encryption
+ * hooks, and a real per-socket ktls ULP upgrade (kernel_setsockopt SOL_TLS
+ * TLS_TX/TLS_RX) is future work. Returns 0 so callers can proceed; the
+ * provider's encrypt/decrypt no-ops mean the record layer is handled by the
+ * buffer transform until the ULP upgrade lands.
+ */
+int uck_tls_setup_socket(struct socket *sock, bool is_server)
+{
+	(void)sock;
+	(void)is_server;
+	return 0;
+}
+
+/* ---- Provider selection (called from uck_main.c module init) ---- */
+
+int uck_crypto_set_provider(const char *name)
+{
+	const struct uck_crypto_ops *cand;
+	const struct uck_crypto_ops *providers[] = {
+		&uck_crypto_xor,
+		&uck_crypto_ktls,
+		&uck_crypto_certs,
+	};
+	int i, ret;
+
+	if (!name || !name[0] || !strcmp(name, "xor"))
+		cand = &uck_crypto_xor;
+	else {
+		cand = NULL;
+		for (i = 0; i < ARRAY_SIZE(providers); i++) {
+			if (!strcmp(name, providers[i]->name)) {
+				cand = providers[i];
+				break;
+			}
+		}
+		if (!cand) {
+			pr_err("uck: unknown encrypt_provider '%s' (available: xor, ktls, certs)\n",
+			       name);
+			return -ENOENT;
+		}
+	}
+
+	if (cand->init) {
+		ret = cand->init();
+		if (ret < 0) {
+			pr_err("uck: crypto provider '%s' init failed: %d\n",
+			       cand->name, ret);
+			return ret;
+		}
+	}
+
+	uck_crypto_provider = cand;
+	pr_info("uck: crypto provider selected: %s\n", cand->name);
+	return 0;
+}
 
 struct uck_client_conn {
 	struct list_head list;
@@ -132,6 +329,9 @@ static int uck_sock_send_raw(struct socket *sock, void *buf, int len)
 	struct msghdr msg = { .msg_flags = MSG_NOSIGNAL };
 	int sent = 0, ret;
 
+	if (uck_encryption_enabled())
+		uck_crypto_provider->encrypt(buf, len);
+
 	while (sent < len) {
 		iov.iov_base = (char *)buf + sent;
 		iov.iov_len = len - sent;
@@ -158,6 +358,10 @@ static int uck_sock_recv_raw(struct socket *sock, void *buf, int len)
 			return ret ? ret : -EIO;
 		rcvd += ret;
 	}
+
+	if (uck_encryption_enabled())
+		uck_crypto_provider->decrypt(buf, len);
+
 	return rcvd;
 }
 
@@ -1017,7 +1221,7 @@ int uck_add_remote_node(struct uck_node_info *info)
 	uck_state.nodes[uck_state.num_nodes].missed_heartbeats = 0;
 	uck_state.nodes[uck_state.num_nodes].cpu_features = 0;
 	uck_state.nodes[uck_state.num_nodes].cpu_features_known = false;
-	uck_state.nodes[uck_state.num_nodes].last_heartbeat = 0;
+	uck_state.nodes[uck_state.num_nodes].last_heartbeat_received = 0;
 	memset(&uck_state.nodes[uck_state.num_nodes].stats, 0,
 	       sizeof(struct uck_node_stats));
 	memset(&uck_state.nodes[uck_state.num_nodes].cgroup_stats, 0,

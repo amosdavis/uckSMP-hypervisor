@@ -56,6 +56,20 @@ bool uck_tls_is_enabled(void)
 	return READ_ONCE(uck_tls_enabled);
 }
 
+/*
+ * encrypt_provider - Name of the in-kernel crypto provider to use when
+ * encrypt_traffic is enabled. Default "xor" (built-in placeholder stub).
+ * "ktls" upgrades sockets to kernel TLS; "certs" derives keys from node
+ * certificate material. Selected once at module init via
+ * uck_crypto_set_provider(); an unknown or failing provider logs an error
+ * and the default xor provider remains active (the plain TCP path is
+ * unaffected since it never dereferences the provider).
+ */
+static char *encrypt_provider = "xor";
+module_param(encrypt_provider, charp, 0444);
+MODULE_PARM_DESC(encrypt_provider,
+		 "Crypto provider for encrypt_traffic (default: xor)");
+
 static bool uck_subsys_enabled(const char *name)
 {
 	const char *p = uck_enabled_subsys;
@@ -699,6 +713,7 @@ static long uck_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case UCK_IOC_ADD_NODE:
 	case UCK_IOC_NODE_LEAVE:
 	case UCK_IOC_FORCE_NODE_STATE:
+	case UCK_IOC_NODE_DRAIN:
 	case UCK_IOC_EXECD_POLL:
 		if (!capable(CAP_SYS_ADMIN)) {
 			atomic_long_inc(&uck_state.err_auth);
@@ -906,6 +921,14 @@ static long uck_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		break;
 	}
 
+	case UCK_IOC_NODE_DRAIN: {
+		struct uck_node_info info;
+		if (copy_from_user(&info, (void __user *)arg, sizeof(info)))
+			return -EFAULT;
+		ret = uck_drain_node(info.node_id);
+		break;
+	}
+
 	case UCK_IOC_EXECD_POLL: {
 		struct uck_execd_req ereq;
 
@@ -984,6 +1007,23 @@ static int __init uck_init(void)
 
 	pr_info("uck: module loaded, /dev/%s created (major %d)\n",
 		UCK_DEVICE_NAME, MAJOR(uck_devno));
+
+	/*
+	 * Select the in-kernel transport encryption provider. The provider
+	 * pointer is only dereferenced when encrypt_traffic is set, so a
+	 * failed selection does not break the default (plain TCP) path; warn
+	 * and keep the default provider.
+	 */
+	ret = uck_crypto_set_provider(encrypt_provider);
+	if (ret < 0) {
+		pr_err("uck: crypto provider '%s' unavailable (%d); "
+		       "using default\n", encrypt_provider, ret);
+	}
+
+	if (encrypt_traffic)
+		pr_info("uck: transport encryption ENABLED\n");
+	else
+		pr_info("uck: transport encryption disabled (plain TCP)\n");
 
 	/* Detect CPU features via HAL and sync module params */
 	uck_state.local_cpu_features = (u64)uck_arch_detect_features();
