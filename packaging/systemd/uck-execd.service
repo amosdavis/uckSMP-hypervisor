@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-2.0
+# uck-execd.service - UCK privilege-separated job execution daemon
+#
+# Polls uck.ko with UCK_IOC_EXECD_POLL for queued remote jobs, forks each one
+# as the requesting uid/gid (initgroups + setgid + setuid, see
+# uck_execd.c:drop_privileges), and reports the exit code back to the kernel.
+# Running jobs in userspace keeps them out of the kernel TCB.
+#
+# No configuration: the daemon takes no options at all — its argv is ignored
+# (uck_execd.c:main does (void)argc; (void)argv;) and every job it runs comes
+# from the kernel.  So there is no /etc/default/uck-execd, and none is needed.
+#
+# Install (the .deb does this for you):
+#   install -m 644 uck-execd.service /lib/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now uck-execd.service
+
+[Unit]
+Description=UCK SMP Hypervisor execution daemon (uck_execd)
+Documentation=man:uck_smp(1) man:uck(4)
+# The kernel queues jobs; without uck.ko loaded the poll just spins on an error
+# and sleeps 500 ms, so ordering matters more than a hard requirement.
+After=network-online.target systemd-modules-load.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/uck_execd
+
+# SIGTERM/SIGINT clear the running flag (uck_execd.c:sighandler); the loop then
+# drains every still-active job with a blocking waitpid(), reports each exit
+# code to the kernel via UCK_IOC_EXECD_POLL, and only then closes /dev/uck.
+# A job can legitimately outlive the 90 s default TimeoutStopSec, so:
+#   - TimeoutStopSec is raised, and
+#   - KillMode=mixed means the SIGTERM goes to the main daemon first (so it can
+#     drain) and SIGKILL only reaches the whole cgroup if it does not finish.
+# Without KillMode=mixed the default control-group kill would SIGKILL the job
+# children outright and their exit codes would never be reported.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=5s
+
+# Jobs are exec'd as /bin/sh -c "<command>" under the *requesting* user's
+# credentials, so the daemon must be able to setuid — hence
+# NoNewPrivileges=no.  The drop happens per job, in the forked child.
+#
+# The daemon itself opens /dev/uck for read/write; the device is created mode
+# 0666 by the module's devnode callback, so root is not strictly required for
+# the open, but UCK_IOC_EXECD_POLL is capability-gated and the daemon needs
+# CAP_SYS_ADMIN to report exit codes.
+User=root
+Group=root
+
+# Hardening, limited to what does not fight the drop-privilege path: the child
+# chdir()s into the requester's working directory, so ProtectHome and
+# ProtectSystem would break it.  PrivateTmp is safe because job stdin/out/err
+# are the daemon's, not the child's.
+NoNewPrivileges=no
+PrivateTmp=yes
+ProtectKernelModules=no
+ProtectControlGroups=no
+
+[Install]
+WantedBy=multi-user.target

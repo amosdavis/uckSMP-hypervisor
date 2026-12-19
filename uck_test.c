@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uck_test.c - Test program for UCK shared memory
  *

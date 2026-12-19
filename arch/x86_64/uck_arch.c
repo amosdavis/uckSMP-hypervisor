@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * arch/x86_64/uck_arch.c - x86_64 HAL implementation for UCK
  */
@@ -6,6 +7,7 @@
 #include <linux/sched.h>
 #include <linux/sched/task_stack.h>
 #include <linux/mm.h>
+#include <linux/string.h>
 #include <asm/cpufeature.h>
 #include <asm/processor.h>
 #include <asm/ptrace.h>
@@ -56,7 +58,7 @@ int uck_arch_capture_regs(struct task_struct *task, void *buf, size_t buflen)
 {
 	struct pt_regs *regs;
 
-	if (buflen < sizeof(struct pt_regs))
+	if (!task || !buf || buflen < sizeof(struct pt_regs))
 		return -EINVAL;
 
 	regs = task_pt_regs(task);

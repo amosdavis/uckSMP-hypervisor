@@ -1,0 +1,62 @@
+# EditorConfig - https://editorconfig.org
+#
+# Matches what is already on disk: the C sources and Kbuild/Makefile are
+# tab-indented (kernel style, 8-column tabs), everything else uses spaces.
+# root=true so a stray .editorconfig inside tests/ cannot override this.
+
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+# C: tabs, kernel style. max_line_length = off because the kernel does not
+# wrap at 80 and the existing sources are wider than that in places.
+[*.{c,h}]
+indent_style = tab
+indent_size = 8
+max_line_length = off
+
+[Makefile]
+indent_style = tab
+
+[Kbuild]
+indent_style = tab
+
+[*.{sh,bash}]
+indent_style = tab
+indent_size = 8
+
+[debian/*]
+indent_style = tab
+indent_size = 8
+
+# Go: gofmt owns this file; tabs are correct.
+[*.go]
+indent_style = tab
+indent_size = 8
+
+# YAML / JSON / Gherkin: two spaces.
+[*.{yml,yaml,json}]
+indent_style = space
+indent_size = 2
+
+[*.feature]
+indent_style = space
+indent_size = 2
+
+[*.md]
+indent_style = space
+indent_size = 2
+# Trailing double-space is a hard line break in Markdown; do not trim it.
+trim_trailing_whitespace = false
+
+[*.{mod,sum,cfg,conf}]
+indent_style = space
+indent_size = 2
+
+[{LICENSE,VERSION}]
+insert_final_newline = true
+trim_trailing_whitespace = true

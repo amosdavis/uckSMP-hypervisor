@@ -1,0 +1,121 @@
+.TH UCK 4 "2026" "ucksmp" "UCK SMP Hypervisor"
+.SH NAME
+uck \- Unified Compute Kernel module
+.SH DESCRIPTION
+.B uck
+turns several QEMU guests into one SMP-like system: shared memory regions
+fault pages in from a peer node,
+.BR fork (2)
+and
+.BR clone (2)
+are intercepted and may be placed on a different node, processes can be
+checkpointed and migrated, and resource accounting is aggregated across the
+cluster.
+.PP
+The module registers the character device
+.IR /dev/uck
+and the
+.IR /proc/uck /
+directory.  The device is created mode 0666, but the administrative ioctls are
+capability-gated:
+.BR UCK_IOC_SET_NODE ,
+.BR UCK_IOC_ADD_NODE ,
+.BR UCK_IOC_NODE_LEAVE
+and
+.BR UCK_IOC_FORCE_NODE_STATE
+require CAP_SYS_ADMIN.  So does
+.BR UCK_IOC_EXECD_POLL ,
+which is how
+.BR uck_execd (8)
+reports job exit codes back.  Several ioctls are additionally refused with
+EACCES while the cluster has no quorum, so a minority partition becomes
+read-only rather than split-brained.
+.SH LIMITS
+Compile-time caps, all in
+.BR uck.h :
+16 nodes (UCK_MAX_NODES), 64 shared regions (UCK_MAX_REGIONS), 256 job slots
+(UCK_MAX_JOBS), 32 pages per batch transfer (UCK_BATCH_MAX_PAGES) and an
+8-page prefetch window (UCK_PREFETCH_WINDOW).
+.SH MODULE PARAMETERS
+All are 0644 (writable at runtime through sysfs) unless noted.
+.TP
+.B enabled_subsys
+Comma-separated list of enabled subsystems, or
+.BR all .
+0444, so it needs a reload.
+.TP
+.B tls_enabled
+Whether the userspace proxy
+.BR uck_netd (8)
+is in the path.  Despite the name there is no TLS on the wire \- the proxy does
+an HMAC\-SHA256 handshake and an HMAC\-SHA256 CTR stream cipher.
+.TP
+.B heartbeat_interval_ms
+Heartbeat interval in milliseconds (default 2000).
+.TP
+.B cluster_secret
+Shared secret for heartbeat HMAC (0600).  Should match the pre-shared key given
+to
+.BR uck_netd .
+.TP
+.B uck_max_pages_pct
+Percentage of system memory UCK pages may use (default 80).
+.TP
+.B max_pages
+Explicit page cap; 0 (the default) means derive it from
+.BR uck_max_pages_pct .
+.TP
+.B uck_quorum_pct
+Minimum percentage of nodes needed for quorum (default 50).
+.TP
+.B uck_page_req_rate
+Max page requests per node per second (default 1000).
+.TP
+.B uck_ioctl_rate
+Max ioctl calls per second (default 10000).
+.SH PROCFS
+.TP
+.IR /proc/uck/nodes
+One line per node: state, address, CPU and memory figures.
+.TP
+.IR /proc/uck/cpuinfo ,
+.IR /proc/uck/meminfo
+Per-node CPU and memory detail.
+.TP
+.IR /proc/uck/status
+One-line cluster summary.
+.TP
+.IR /proc/uck/jobs
+Job table: ID, node, state, exit code, command.
+.TP
+.IR /proc/uck/latency
+Page-fetch latency histogram in microseconds.
+.TP
+.IR /proc/uck/pages
+Page state distribution: total, shared, exclusive, in-transit.
+.TP
+.IR /proc/uck/errors
+Error counters: auth, migrate, ratelimit, futex, page_fault, page_fetch.
+.TP
+.IR /proc/uck/migrations
+Migration total and failure count.
+.TP
+.IR /proc/uck/config
+Protocol version, architecture, CPU features, cluster epoch, quorum state,
+heartbeat interval, TLS flag, task and page caps, prefetch window and the
+enabled subsystems.
+.TP
+.IR /proc/uck/audit
+Audit ring, mode 0400.
+.TP
+.IR /proc/uck/cgroup
+Per-node task count, CPU milliseconds and memory, plus a TOTAL row.
+.TP
+.IR /proc/uck/futex
+Active waiters, pending acknowledgements and futex errors.
+.SH SEE ALSO
+.BR uckd (8),
+.BR uckctl (8),
+.BR uck_smp (1),
+.BR uck_execd (8),
+.BR uck_netd (8)

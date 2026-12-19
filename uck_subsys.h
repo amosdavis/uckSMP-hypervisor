@@ -50,5 +50,6 @@ void uck_subsys_notify_all(enum uck_event event, void *data);
 /* Initialize/teardown the subsystem framework */
 void uck_subsys_init(void);
 void uck_subsys_exit(void);
+void uck_subsys_list_names(char *buf, size_t size);
 
 #endif /* _UCK_SUBSYS_H */

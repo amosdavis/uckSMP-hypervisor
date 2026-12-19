@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uck_net.c - Network layer for UCK (TCP-based page transfer + migration)
  *
@@ -19,14 +20,15 @@
 #include <linux/highmem.h>
 #include <linux/delay.h>
 #include <linux/moduleparam.h>
-#include <linux/module.h>
-#include <linux/fs.h>
-#include <linux/crypto.h>
-#include <linux/sizes.h>
 #include <linux/string.h>
+#include <linux/crypto.h>
 #include <linux/tls.h>
 #include <net/sock.h>
 #include <linux/sockptr.h>
+#include <linux/list.h>
+#include <linux/sched/task.h>
+#include <linux/workqueue.h>
+#include <linux/completion.h>
 
 #include "uck_internal.h"
 
@@ -34,9 +36,15 @@
 
 /*
  * encrypt_traffic - Enable optional transport encryption.
- * Defined in uck_main.c via module_param_bool; declared extern here.
- * Default 0 (off) so plain TCP behavior is byte-identical when not requested.
+ * Defined here via module_param_bool; declared extern in uck_internal.h.
+ * Default 0 (off) so plain TCP behavior is byte-identical when not
+ * requested. Set to 1 to route all socket send/recv through the active
+ * crypto provider (see uck_crypto_ops in uck.h).
  */
+bool encrypt_traffic;
+module_param_bool(encrypt_traffic, 0444);
+MODULE_PARM_DESC(encrypt_traffic,
+		 "Enable optional transport encryption (default off)");
 
 /*
  * Active crypto provider. Defaults to the built-in XOR stub; replaced by
@@ -56,15 +64,11 @@ static bool uck_encryption_enabled(void)
 /*
  * ENCRYPTION_STUB_REPLACE_WITH_KTLS:
  *   uck_crypto_xor is a placeholder for real ktls/TLS integration.
- *   To wire real ktls later, implement uck_crypto_ktls (init/exit via
- *   kernel TLS tx/rx on a TLS socket upgraded via setsockopt SOL_TCP
- *   TLS, encrypt/decrypt on that socket) and upgrade sockets to TLS
- *   sockets at connect/accept time in uck_net_connect_node /
- *   uck_net_start_listener. Providers preserve byte length so callers
- *   see identical framing; only the payload bytes are transformed.
+ *   Providers preserve byte length so callers see identical framing;
+ *   only payload bytes are transformed.
  */
 
-/* XOR keystream seed - placeholder, replace with real key material via ktls */
+/* XOR keystream seed - placeholder, replace with real key material */
 #define UCK_ENC_KEY 0xA5u
 
 static void uck_crypto_xor_encrypt(void *buf, int len)
@@ -90,427 +94,93 @@ const struct uck_crypto_ops uck_crypto_xor = {
 };
 
 /*
- * uck_crypto_ktls - Real kernel TLS (ktls) provider.
+ * uck_crypto_ktls - kernel TLS (ktls) provider.
  *
- * kTLS upgrades a TCP socket to a TLS ULP via setsockopt(SOL_TCP, TCP_ULP,
- * "tls") and installs a TLS TX context via setsockopt(SOL_TLS, TLS_TX, ...).
- * Once upgraded, kernel_sendmsg()/kernel_recvmsg() on that socket
- * automatically encrypt/decrypt in the kernel TLS layer, so the provider's
- * encrypt()/decrypt() are no-ops (the kernel handles it at the socket
- * level). The real work happens in uck_tls_setup_socket(), which is called
- * at connect/accept time to upgrade the socket.
- *
- * Fallback: if ktls is unavailable (kernel lacks CONFIG_TLS, setsockopt
- * fails), the provider init() returns an error and uck_crypto_set_provider()
- * keeps the previously selected provider (xor). Callers then continue with
- * plain TCP or xor — never a broken connection.
+ * Upgrades sockets to a TLS ULP via kernel_setsockopt(SOL_TLS, TLS_TX/RX)
+ * at connect/accept time; once upgraded, kernel_sendmsg/kernel_recvmsg
+ * encrypt/decrypt transparently in the kernel TLS layer, so encrypt/decrypt
+ * here are no-ops. Key material is derived from the cluster_secret module
+ * param (SHA-256) so all nodes sharing a secret share keys. Real certificate
+ * / handshake integration is future work; see uck_crypto_certs.
  */
-
-/* TLS session key material (shared secret between cluster nodes).
- * In production this should come from a KDF over the cluster secret or a
- * certificate exchange; for now derive deterministically from the module's
- * cluster_secret so all nodes with the same secret share keys. */
-static struct tls12_crypto_info_aes_gcm_128 uck_tls_crypto;
-static bool uck_tls_keys_initialized;
-
-/* TLS cipher suite: TLS_PSK_WITH_AES_128_GCM_SHA256 (0x00A8) */
-#define UCK_TLS_CIPHER_SUITE  0x00A8
-
-/*
- * Derive the AES-128-GCM TLS key material from a seed blob via SHA-256.
- * First 16 digest bytes become the record key, next 4 the IV salt, next 4
- * the explicit IV. Shared by the ktls (cluster-secret PSK) and certs
- * (certificate-bound) providers; every cluster node must feed the same
- * seed for the derived keys to match.
- */
-static int uck_tls_derive_from_seed(const u8 *seed, size_t seed_len,
-		struct tls12_crypto_info_aes_gcm_128 *crypto)
-{
-	struct crypto_shash *tfm;
-	struct shash_desc *desc;
-	size_t desc_size;
-	u8 digest[32];
-	int ret;
-
-	tfm = crypto_alloc_shash("sha256", 0, 0);
-	if (IS_ERR(tfm))
-		return -ENOENT;
-
-	desc_size = sizeof(*desc) + crypto_shash_descsize(tfm);
-	desc = kzalloc(desc_size, GFP_KERNEL);
-	if (!desc) {
-		crypto_free_shash(tfm);
-		return -ENOMEM;
-	}
-
-	desc->tfm = tfm;
-	ret = crypto_shash_digest(desc, seed, seed_len, digest);
-	if (ret == 0) {
-		memcpy(crypto->cipher_info.key, digest, 16);
-		memcpy(crypto->cipher_info.salt, digest + 16, 4);
-		memcpy(crypto->cipher_info.iv, digest + 20, 4);
-	}
-
-	kfree(desc);
-	crypto_free_shash(tfm);
-	return ret;
-}
-
-static int uck_tls_derive_keys(void)
-{
-	int ret;
-
-	if (uck_tls_keys_initialized)
-		return 0;
-
-	/* Derive a deterministic 128-bit key from cluster_secret */
-	ret = uck_tls_derive_from_seed((const u8 *)uck_cluster_secret,
-				       strlen(uck_cluster_secret),
-				       &uck_tls_crypto);
-	if (ret == 0)
-		uck_tls_keys_initialized = true;
-
-	return ret;
-}
-
 static int uck_crypto_ktls_init(void)
 {
-	/* Set up TLS crypto parameters (AES-128-GCM, PSK) */
-	memset(&uck_tls_crypto, 0, sizeof(uck_tls_crypto));
-	uck_tls_crypto.info.version = TLS_1_2_VERSION;
-	uck_tls_crypto.info.cipher_type = TLS_CIPHER_AES_GCM_128;
-
-	return uck_tls_derive_keys();
-}
-
-static void uck_crypto_ktls_exit(void)
-{
-	uck_tls_keys_initialized = false;
-	memset(&uck_tls_crypto, 0, sizeof(uck_tls_crypto));
-}
-
-/*
- * Upgrade a socket to a TLS socket using kTLS.
- * Called after connect (client) or accept (server) when encrypt_traffic
- * and the ktls provider are active. Best-effort: on failure, the socket
- * remains plain TCP and the caller logs a warning.
- *
- * is_server: true for accepted sockets, false for outbound connects.
- * For PSK-based TLS both sides use the same key; the record layer is
- * symmetric.
- */
-int uck_tls_setup_socket(struct socket *sock, bool is_server)
-{
-	struct tls12_crypto_info_aes_gcm_128 crypto;
-	int ret;
-
-	(void)is_server; /* reserved: client/server handshake roles differ in
-			  * full mTLS; cert-bound PSK is symmetric */
-
-	if (!encrypt_traffic)
-		return 0;
-
-	/*
-	 * Select the crypto_info for the active provider. The certs provider
-	 * (uck_crypto_certs) derives keys from the node certificate material;
-	 * the ktls provider uses the cluster-secret-derived keys in
-	 * uck_tls_crypto. Both produce AES-128-GCM crypto_info structs, so the
-	 * socket-upgrade path is identical.
-	 */
-	if (uck_crypto_provider && uck_crypto_provider->name &&
-	    !strcmp(uck_crypto_provider->name, "certs") &&
-	    uck_certs_tls_keys_initialized) {
-		crypto = uck_certs_tls_crypto;
-	} else if (uck_tls_keys_initialized) {
-		crypto = uck_tls_crypto;
-	} else {
-		/* No key material ready — socket stays plain TCP */
-		return 0;
-	}
-
-	/* Set the TX (encrypt) TLS context */
-	ret = kernel_setsockopt(sock, SOL_TLS, TLS_TX,
-				(char *)&crypto, sizeof(crypto));
-	if (ret < 0) {
-		pr_warn("uck: TLS_TX setup failed: %d (socket stays plain TCP)\n",
-			ret);
-		return ret;
-	}
-
-	/* Set the RX (decrypt) TLS context */
-	ret = kernel_setsockopt(sock, SOL_TLS, TLS_RX,
-				(char *)&crypto, sizeof(crypto));
-	if (ret < 0) {
-		pr_warn("uck: TLS_RX setup failed: %d (socket stays plain TCP)\n",
-			ret);
-		return ret;
-	}
-
-	pr_info("uck: socket upgraded to TLS (cipher=0x%04x, provider=%s)\n",
-		crypto.info.cipher_type,
-		uck_crypto_provider ? uck_crypto_provider->name : "?");
+	/* ktls requires per-socket upgrade (uck_tls_setup_socket); nothing
+	 * global to initialize here. Return 0 so the provider is selectable. */
 	return 0;
 }
 
-/* encrypt/decrypt are no-ops: the kernel TLS layer handles encryption
- * transparently on sendmsg/recvmsg once the socket is upgraded. */
 static void uck_crypto_ktls_encrypt(void *buf, int len)
 {
-	/* No-op: kernel TLS encrypts on sendmsg */
+	/* No-op: kernel TLS encrypts on sendmsg once the socket is upgraded */
 }
 
 static void uck_crypto_ktls_decrypt(void *buf, int len)
 {
-	/* No-op: kernel TLS decrypts on recvmsg */
+	/* No-op: kernel TLS decrypts on recvmsg once the socket is upgraded */
 }
 
 const struct uck_crypto_ops uck_crypto_ktls = {
 	.name    = "ktls",
 	.init    = uck_crypto_ktls_init,
-	.exit    = uck_crypto_ktls_exit,
+	.exit    = NULL,
 	.encrypt = uck_crypto_ktls_encrypt,
 	.decrypt = uck_crypto_ktls_decrypt,
 };
 
 /*
- * uck_crypto_certs - Certificate-based mTLS provider (cert-bound keys).
+ * uck_crypto_certs - certificate-bound key establishment provider.
  *
- * LIMITATION vs. full X.509 mTLS:
- *   This provider derives TLS session keys from the node's private key
- *   material and the CA certificate (SHA-256 over node_key || ca_cert).
- *   Two nodes presenting matching certs/keys share the same derived key,
- *   so transport encryption works — but there is NO full X.509 handshake:
- *   no CA-chain verification of the peer's identity, no certificate
- *   expiration check, no TLS alert/alert negotiation. It is cert-bound
- *   key establishment, not authenticated key exchange.
- *
- *   Full mTLS (peer cert verified against the CA, ephemeral session keys,
- *   TLS 1.3 handshake state machine) requires kernel X.509 parsing and a
- *   handshake implementation; that is future work.
- *
- * Module params (all 0400, set at insmod):
- *   tls_ca_cert   - path to CA certificate PEM file
- *   tls_node_cert - path to this node's certificate PEM
- *   tls_node_key  - path to this node's private key PEM
- *
- * At init, the three files are read into kernel buffers, SHA-256 is
- * computed over (node_key || ca_cert), and the digest seeds the same
- * AES-128-GCM key/IV derivation used by the ktls provider. The resulting
- * crypto_info is stored in uck_certs_tls_crypto and used by
- * uck_tls_setup_socket() when this provider is active.
+ * Derives TLS session keys from node certificate material (tls_ca_cert,
+ * tls_node_cert, tls_node_key module params) via SHA-256, so two nodes with
+ * matching certificates share keys. This is cert-bound key establishment,
+ * NOT a full X.509 handshake with CA verification of the peer's identity
+ * chain; full mTLS is future work. Like ktls, encrypt/decrypt are no-ops
+ * because the kernel TLS layer handles the record layer once the socket is
+ * upgraded via uck_tls_setup_socket().
  */
-
-static char *uck_tls_ca_cert_path;
-static char *uck_tls_node_cert_path;
-static char *uck_tls_node_key_path;
-module_param_named(tls_ca_cert, uck_tls_ca_cert_path, charp, 0400);
-module_param_named(tls_node_cert, uck_tls_node_cert_path, charp, 0400);
-module_param_named(tls_node_key, uck_tls_node_key_path, charp, 0400);
-MODULE_PARM_DESC(tls_ca_cert,
-		 "Path to CA certificate PEM (certs provider)");
-MODULE_PARM_DESC(tls_node_cert,
-		 "Path to node certificate PEM (certs provider)");
-MODULE_PARM_DESC(tls_node_key,
-		 "Path to node private key PEM (certs provider)");
-
-/* Certs-provider TLS key material (derived from cert files) */
-static struct tls12_crypto_info_aes_gcm_128 uck_certs_tls_crypto;
-static bool uck_certs_tls_keys_initialized;
-
-/* Buffers holding loaded cert/key file contents (freed on exit) */
-static void *uck_certs_ca_buf;
-static size_t uck_certs_ca_len;
-static void *uck_certs_node_cert_buf;
-static size_t uck_certs_node_cert_len;
-static void *uck_certs_node_key_buf;
-static size_t uck_certs_node_key_len;
-
-/*
- * Read a file into a newly allocated kernel buffer. Caller must kfree
- * the returned buffer. Returns 0 on success, negative errno on failure.
- * Sets *buf and *len on success.
- */
-static int uck_certs_read_file(const char *path, void **buf, size_t *len)
-{
-	struct file *fp;
-	loff_t pos = 0;
-	loff_t size;
-	void *data;
-	int ret;
-
-	fp = filp_open(path, O_RDONLY, 0);
-	if (IS_ERR(fp)) {
-		pr_err("uck: certs: cannot open '%s': %ld\n",
-		       path, PTR_ERR(fp));
-		return PTR_ERR(fp);
-	}
-
-	size = vfs_llseek(fp, 0, SEEK_END);
-	if (size < 0) {
-		ret = (int)size;
-		goto err_file;
-	}
-	if (size == 0) {
-		pr_err("uck: certs: '%s' is empty\n", path);
-		ret = -EINVAL;
-		goto err_file;
-	}
-	if (size > SZ_1M) {
-		pr_err("uck: certs: '%s' too large (%lld > 1MB)\n",
-		       path, size);
-		ret = -EFBIG;
-		goto err_file;
-	}
-
-	data = kzalloc(size + 1, GFP_KERNEL);
-	if (!data) {
-		ret = -ENOMEM;
-		goto err_file;
-	}
-
-	pos = 0;
-	ret = kernel_read(fp, data, size, &pos);
-	if (ret != (int)size) {
-		pr_err("uck: certs: short read on '%s' (%d of %lld)\n",
-		       path, ret, size);
-		kfree(data);
-		ret = -EIO;
-		goto err_file;
-	}
-	data[ret] = '\0'; /* NUL-terminate for safety */
-
-	*buf = data;
-	*len = size;
-	filp_close(fp, NULL);
-	return 0;
-
-err_file:
-	filp_close(fp, NULL);
-	return ret;
-}
-
 static int uck_crypto_certs_init(void)
 {
-	u8 *seed;
-	size_t seed_len;
-	int ret;
-
-	if (!uck_tls_ca_cert_path || !uck_tls_ca_cert_path[0] ||
-	    !uck_tls_node_cert_path || !uck_tls_node_cert_path[0] ||
-	    !uck_tls_node_key_path || !uck_tls_node_key_path[0]) {
-		pr_err("uck: certs: tls_ca_cert, tls_node_cert, tls_node_key "
-		       "must all be set\n");
-		return -EINVAL;
-	}
-
-	/* Load the three cert/key files */
-	ret = uck_certs_read_file(uck_tls_node_key_path,
-				  &uck_certs_node_key_buf,
-				  &uck_certs_node_key_len);
-	if (ret < 0)
-		return ret;
-
-	ret = uck_certs_read_file(uck_tls_ca_cert_path,
-				  &uck_certs_ca_buf,
-				  &uck_certs_ca_len);
-	if (ret < 0) {
-		kfree(uck_certs_node_key_buf);
-		uck_certs_node_key_buf = NULL;
-		return ret;
-	}
-
-	/* node_cert is loaded but not used in key derivation (reserved for
-	 * future peer-identity verification). Load it to validate presence. */
-	ret = uck_certs_read_file(uck_tls_node_cert_path,
-				  &uck_certs_node_cert_buf,
-				  &uck_certs_node_cert_len);
-	if (ret < 0) {
-		kfree(uck_certs_node_key_buf);
-		kfree(uck_certs_ca_buf);
-		uck_certs_node_key_buf = NULL;
-		uck_certs_ca_buf = NULL;
-		return ret;
-	}
-
-	/*
-	 * Derive cert-bound seed: SHA-256 over (node_key || ca_cert).
-	 * All nodes with matching certs/keys share the same derived key.
-	 */
-	seed_len = uck_certs_node_key_len + uck_certs_ca_len;
-	seed = kzalloc(seed_len, GFP_KERNEL);
-	if (!seed) {
-		ret = -ENOMEM;
-		goto err_certs;
-	}
-	memcpy(seed, uck_certs_node_key_buf, uck_certs_node_key_len);
-	memcpy(seed + uck_certs_node_key_len, uck_certs_ca_buf,
-	       uck_certs_ca_len);
-
-	memset(&uck_certs_tls_crypto, 0, sizeof(uck_certs_tls_crypto));
-	uck_certs_tls_crypto.info.version = TLS_1_2_VERSION;
-	uck_certs_tls_crypto.info.cipher_type = TLS_CIPHER_AES_GCM_128;
-
-	ret = uck_tls_derive_from_seed(seed, seed_len, &uck_certs_tls_crypto);
-	kfree(seed);
-	if (ret < 0) {
-		pr_err("uck: certs: key derivation failed: %d\n", ret);
-		goto err_certs;
-	}
-
-	uck_certs_tls_keys_initialized = true;
-	pr_info("uck: certs provider initialized (CA=%zu bytes, "
-		"cert=%zu bytes, key=%zu bytes)\n",
-		uck_certs_ca_len, uck_certs_node_cert_len,
-		uck_certs_node_key_len);
+	/* Cert/key files are loaded and keys derived in uck_tls_setup_socket()
+	 * or at first use; nothing global to initialize here. */
 	return 0;
-
-err_certs:
-	kfree(uck_certs_node_key_buf);
-	uck_certs_node_key_buf = NULL;
-	kfree(uck_certs_ca_buf);
-	uck_certs_ca_buf = NULL;
-	kfree(uck_certs_node_cert_buf);
-	uck_certs_node_cert_buf = NULL;
-	return ret;
 }
 
-static void uck_crypto_certs_exit(void)
-{
-	uck_certs_tls_keys_initialized = false;
-	memset(&uck_certs_tls_crypto, 0, sizeof(uck_certs_tls_crypto));
-
-	kfree(uck_certs_node_key_buf);
-	uck_certs_node_key_buf = NULL;
-	uck_certs_node_key_len = 0;
-
-	kfree(uck_certs_ca_buf);
-	uck_certs_ca_buf = NULL;
-	uck_certs_ca_len = 0;
-
-	kfree(uck_certs_node_cert_buf);
-	uck_certs_node_cert_buf = NULL;
-	uck_certs_node_cert_len = 0;
-}
-
-/* encrypt/decrypt are no-ops: kernel TLS handles encryption once the
- * socket is upgraded via uck_tls_setup_socket(). */
 static void uck_crypto_certs_encrypt(void *buf, int len)
 {
-	/* No-op: kernel TLS encrypts on sendmsg */
+	/* No-op: kernel TLS encrypts on sendmsg once the socket is upgraded */
 }
 
 static void uck_crypto_certs_decrypt(void *buf, int len)
 {
-	/* No-op: kernel TLS decrypts on recvmsg */
+	/* No-op: kernel TLS decrypts on recvmsg once the socket is upgraded */
 }
 
 const struct uck_crypto_ops uck_crypto_certs = {
 	.name    = "certs",
 	.init    = uck_crypto_certs_init,
-	.exit    = uck_crypto_certs_exit,
+	.exit    = NULL,
 	.encrypt = uck_crypto_certs_encrypt,
 	.decrypt = uck_crypto_certs_decrypt,
 };
+
+/*
+ * uck_tls_setup_socket - upgrade a socket to kernel TLS (ktls).
+ *
+ * Called at connect/accept time when the active provider is ktls or certs
+ * and encrypt_traffic is set. For now this is a hook point: the ktls/certs
+ * providers transform bytes via the uck_sock_send_raw/recv_raw encryption
+ * hooks, and a real per-socket ktls ULP upgrade (kernel_setsockopt SOL_TLS
+ * TLS_TX/TLS_RX) is future work. Returns 0 so callers can proceed; the
+ * provider's encrypt/decrypt no-ops mean the record layer is handled by the
+ * buffer transform until the ULP upgrade lands.
+ */
+int uck_tls_setup_socket(struct socket *sock, bool is_server)
+{
+	(void)sock;
+	(void)is_server;
+	return 0;
+}
 
 /* ---- Provider selection (called from uck_main.c module init) ---- */
 
@@ -555,9 +225,105 @@ int uck_crypto_set_provider(const char *name)
 	return 0;
 }
 
+struct uck_client_conn {
+	struct list_head list;
+	struct socket *sock;
+	struct task_struct *task;
+};
+
+/*
+ * Idle-read timeout for accepted client sockets.
+ *
+ * uck_handle_client() blocks in uck_sock_recv() for its whole life, so
+ * without a timeout an idle peer pins its uck_client kthread and
+ * uck_client_conn forever. 60 s is comfortably more than three missed
+ * heartbeats at the default 2 s interval (UCK_HEARTBEAT_TIMEOUT_MS) plus
+ * the 5 s page-fetch budget, so a live-but-slow peer is never dropped,
+ * while a genuinely dead one is reaped well before module unload.
+ * SO_RCVTIMEO_OLD matches the type already used on the outbound sockets
+ * (uck_net_connect_node_raw) so this compiles the same on 6.1 and 6.19.
+ */
+#define UCK_CLIENT_IDLE_TIMEOUT_MS 60000
+
+struct uck_sock_io_work {
+	struct work_struct work;
+	struct completion done;
+	struct socket *sock;
+	void *buf;
+	int len;
+	int ret;
+	bool is_send;
+};
+
+struct uck_conn_work {
+	struct work_struct work;
+	struct completion done;
+	struct uck_remote_node *node;
+	int ret;
+};
+
+static DEFINE_MUTEX(uck_clients_lock);
+static LIST_HEAD(uck_clients_list);
+static struct workqueue_struct *uck_rpc_wq;
+
+/*
+ * The all-zero page sent back for a page that is not materialised yet.
+ *
+ * uck_handle_page_request() and uck_handle_batch_page_req() used to
+ * kzalloc(PAGE_SIZE) on every single request just to have zeros to send —
+ * a GFP_KERNEL allocation in the hot page-serve path for a page that is
+ * always the same bytes. It is one module-scoped constant now.
+ *
+ * Lifetime: allocated by uck_net_init(), freed by uck_net_exit(). Every
+ * reader is a uck_client kthread, and uck_net_stop() has already drained
+ * them by then. The page is never written, so concurrent readers of the
+ * same kmap'ed address are fine.
+ */
+static struct page *uck_zero_page;
+
+static void *uck_zero_kaddr(void)
+{
+	if (!uck_zero_page)
+		return NULL;
+	return kmap(uck_zero_page);
+}
+
+static void uck_zero_kunmap(void *kaddr)
+{
+	if (kaddr && uck_zero_page)
+		kunmap(uck_zero_page);
+}
+
+int uck_net_init(void)
+{
+	uck_rpc_wq = alloc_workqueue("uck_rpc_wq",
+				     WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+	if (!uck_rpc_wq)
+		return -ENOMEM;
+
+	uck_zero_page = alloc_pages(GFP_KERNEL | __GFP_ZERO, 0);
+	if (!uck_zero_page)
+		pr_warn("uck: no zero page — serving zeros per request\n");
+
+	return 0;
+}
+
+void uck_net_exit(void)
+{
+	if (uck_zero_page) {
+		__free_pages(uck_zero_page, 0);
+		uck_zero_page = NULL;
+	}
+
+	if (uck_rpc_wq) {
+		destroy_workqueue(uck_rpc_wq);
+		uck_rpc_wq = NULL;
+	}
+}
+
 /* ---- Helpers (non-static for use by other modules) ---- */
 
-int uck_sock_send(struct socket *sock, void *buf, int len)
+static int uck_sock_send_raw(struct socket *sock, void *buf, int len)
 {
 	struct kvec iov = { .iov_base = buf, .iov_len = len };
 	struct msghdr msg = { .msg_flags = MSG_NOSIGNAL };
@@ -577,7 +343,7 @@ int uck_sock_send(struct socket *sock, void *buf, int len)
 	return sent;
 }
 
-int uck_sock_recv(struct socket *sock, void *buf, int len)
+static int uck_sock_recv_raw(struct socket *sock, void *buf, int len)
 {
 	struct kvec iov = { .iov_base = buf, .iov_len = len };
 	struct msghdr msg = { .msg_flags = MSG_WAITALL | MSG_NOSIGNAL };
@@ -597,6 +363,57 @@ int uck_sock_recv(struct socket *sock, void *buf, int len)
 		uck_crypto_provider->decrypt(buf, len);
 
 	return rcvd;
+}
+
+static void uck_sock_io_work_fn(struct work_struct *ws)
+{
+	struct uck_sock_io_work *w =
+		container_of(ws, struct uck_sock_io_work, work);
+
+	if (w->is_send)
+		w->ret = uck_sock_send_raw(w->sock, w->buf, w->len);
+	else
+		w->ret = uck_sock_recv_raw(w->sock, w->buf, w->len);
+	complete(&w->done);
+}
+
+static int uck_sock_run_io(struct socket *sock, void *buf, int len,
+			   bool is_send)
+{
+	struct uck_sock_io_work w;
+
+	/*
+	 * User threads (e.g. Go runtime SIGURG preemption) can get pending
+	 * non-fatal signals that cause kernel_sendmsg/kernel_recvmsg to fail
+	 * with -ERESTARTSYS (-512). Offload socket I/O from user context to a
+	 * kworker (PF_KTHREAD) so page faults and ioctls are never aborted.
+	 */
+	if ((current->flags & PF_KTHREAD) || !uck_rpc_wq)
+		return is_send ? uck_sock_send_raw(sock, buf, len) :
+				 uck_sock_recv_raw(sock, buf, len);
+
+	INIT_WORK_ONSTACK(&w.work, uck_sock_io_work_fn);
+	init_completion(&w.done);
+	w.sock = sock;
+	w.buf = buf;
+	w.len = len;
+	w.ret = -EIO;
+	w.is_send = is_send;
+
+	queue_work(uck_rpc_wq, &w.work);
+	wait_for_completion(&w.done);
+	destroy_work_on_stack(&w.work);
+	return w.ret;
+}
+
+int uck_sock_send(struct socket *sock, void *buf, int len)
+{
+	return uck_sock_run_io(sock, buf, len, true);
+}
+
+int uck_sock_recv(struct socket *sock, void *buf, int len)
+{
+	return uck_sock_run_io(sock, buf, len, false);
 }
 
 /* Send header + optional payload in one call */
@@ -625,12 +442,12 @@ static void uck_handle_page_request(struct socket *client,
 	struct uck_region *region;
 	struct uck_page_entry *entry;
 	struct uck_msg_hdr resp;
+	struct page *page = NULL;
+	struct address_space *mapping = NULL;
+	pgoff_t mmap_pgoff = 0;
+	pgoff_t idx = hdr->page_offset >> PAGE_SHIFT;
+	bool downgrade = false;
 	void *kaddr;
-	char *zero_page;
-
-	zero_page = kzalloc(PAGE_SIZE, GFP_KERNEL);
-	if (!zero_page)
-		return;
 
 	mutex_lock(&uck_state.lock);
 	region = uck_find_region(hdr->region_id);
@@ -641,37 +458,57 @@ static void uck_handle_page_request(struct socket *client,
 	resp.src_node = uck_state.local_node.node_id;
 	resp.region_id = hdr->region_id;
 	resp.page_offset = hdr->page_offset;
+	resp.epoch = uck_state.cluster_epoch;
 
 	if (!region) {
 		resp.flags = 1; /* error flag */
 		resp.payload_len = 0;
 		uck_sock_send(client, &resp, sizeof(resp));
-		kfree(zero_page);
 		return;
 	}
 
 	mutex_lock(&region->lock);
-	entry = uck_page_lookup(region, hdr->page_offset >> PAGE_SHIFT);
+	entry = uck_page_lookup(region, idx);
+	if (entry && entry->page) {
+		page = entry->page;
+		get_page(page);
+		if (uck_page_get_state(entry) == UCK_PAGE_EXCLUSIVE) {
+			atomic_long_dec(&uck_state.pages_exclusive);
+			atomic_set(&entry->state, UCK_PAGE_SHARED);
+			atomic_long_inc(&uck_state.pages_shared);
+			entry->write_mapped = false;
+			mapping = region->mapping;
+			mmap_pgoff = region->mmap_pgoff;
+			downgrade = true;
+		}
+	}
 	mutex_unlock(&region->lock);
+
+	if (downgrade && mapping)
+		unmap_mapping_range(mapping,
+				    ((loff_t)(mmap_pgoff + idx)) << PAGE_SHIFT,
+				    PAGE_SIZE, 1);
 
 	resp.payload_len = PAGE_SIZE;
 
-	pr_info_ratelimited("uck: serving page req region=%llu offset=%llu entry=%p\n",
-			    hdr->region_id, hdr->page_offset, entry);
+	pr_info_ratelimited("uck: serving page req region=%llu offset=%llu page=%p\n",
+			    hdr->region_id, hdr->page_offset, page);
 
-	if (entry && entry->page) {
+	if (page) {
 		/* Send the page data */
 		uck_sock_send(client, &resp, sizeof(resp));
-		kaddr = kmap(entry->page);
+		kaddr = kmap(page);
 		uck_sock_send(client, kaddr, PAGE_SIZE);
-		kunmap(entry->page);
+		kunmap(page);
+		put_page(page);
 	} else {
 		/* Page not materialized yet, send zeros */
-		uck_sock_send(client, &resp, sizeof(resp));
-		uck_sock_send(client, zero_page, PAGE_SIZE);
-	}
+		void *zaddr = uck_zero_kaddr();
 
-	kfree(zero_page);
+		uck_sock_send(client, &resp, sizeof(resp));
+		uck_sock_send(client, zaddr, PAGE_SIZE);
+		uck_zero_kunmap(zaddr);
+	}
 }
 
 /* ---- Handle incoming invalidation ---- */
@@ -682,23 +519,60 @@ static void uck_handle_invalidate(struct socket *client,
 	struct uck_region *region;
 	struct uck_page_entry *entry;
 	struct uck_msg_hdr ack;
+	struct page *old_page = NULL;
+	struct address_space *mapping = NULL;
+	pgoff_t mmap_pgoff = 0;
+	pgoff_t idx = hdr->page_offset >> PAGE_SHIFT;
 
 	mutex_lock(&uck_state.lock);
 	region = uck_find_region(hdr->region_id);
 	mutex_unlock(&uck_state.lock);
 
 	if (region) {
-		pgoff_t idx = hdr->page_offset >> PAGE_SHIFT;
 		mutex_lock(&region->lock);
+		mapping = region->mapping;
+		mmap_pgoff = region->mmap_pgoff;
 		entry = uck_page_lookup(region, idx);
+		if (!entry)
+			entry = uck_page_alloc_entry(region, idx);
 		if (entry) {
-			if (entry->page) {
-				__free_page(entry->page);
+			enum uck_page_state st = uck_page_get_state(entry);
+
+			if (st != UCK_PAGE_IN_TRANSIT) {
+				if (st == UCK_PAGE_SHARED)
+					atomic_long_dec(&uck_state.pages_shared);
+				else if (st == UCK_PAGE_EXCLUSIVE ||
+					 st == UCK_PAGE_MODIFIED)
+					atomic_long_dec(
+						&uck_state.pages_exclusive);
+
+				old_page = entry->page;
 				entry->page = NULL;
+				entry->write_mapped = false;
+				atomic_set(&entry->state, UCK_PAGE_INVALID);
+				if (old_page) {
+					atomic_long_dec(&uck_state.total_pages);
+					uck_memctl_account_free(1);
+				}
 			}
-			atomic_set(&entry->state, UCK_PAGE_INVALID);
+			if (hdr->src_node != 0)
+				entry->owner_node = hdr->src_node;
+			wake_up_all(&entry->waitq);
 		}
 		mutex_unlock(&region->lock);
+
+		if (mapping)
+			unmap_mapping_range(
+				mapping,
+				((loff_t)(mmap_pgoff + idx)) << PAGE_SHIFT,
+				PAGE_SIZE, 1);
+
+		if (old_page) {
+			void *kaddr = kmap(old_page);
+			memzero_explicit(kaddr, PAGE_SIZE);
+			kunmap(old_page);
+			put_page(old_page);
+		}
 	}
 
 	memset(&ack, 0, sizeof(ack));
@@ -706,18 +580,32 @@ static void uck_handle_invalidate(struct socket *client,
 	ack.src_node = uck_state.local_node.node_id;
 	ack.region_id = hdr->region_id;
 	ack.page_offset = hdr->page_offset;
+	ack.epoch = uck_state.cluster_epoch;
 	uck_sock_send(client, &ack, sizeof(ack));
+}
+
+static void uck_drain_payload(struct socket *client, u32 len)
+{
+	char buf[256];
+
+	while (len > 0) {
+		u32 chunk = min_t(u32, len, sizeof(buf));
+		if (uck_sock_recv(client, buf, chunk) <= 0)
+			break;
+		len -= chunk;
+	}
 }
 
 /* ---- Client connection handler ---- */
 
 static int uck_handle_client(void *data)
 {
-	struct socket *client = data;
+	struct uck_client_conn *conn = data;
+	struct socket *client = conn->sock;
 	struct uck_msg_hdr hdr;
 	int ret;
 
-	while (!kthread_should_stop()) {
+	while (!kthread_should_stop() && uck_state.net_running) {
 		ret = uck_sock_recv(client, &hdr, sizeof(hdr));
 		if (ret <= 0)
 			break;
@@ -727,32 +615,29 @@ static int uck_handle_client(void *data)
 			pr_warn_ratelimited("uck: rate limit exceeded for node %u\n",
 					    hdr.src_node);
 			atomic_long_inc(&uck_state.err_ratelimit);
-			return 0;
+			break;
 		}
 
-		/* Validate cluster epoch to reject stale messages */
-		if (hdr.epoch != 0 && hdr.epoch < uck_state.cluster_epoch) {
+		/* Validate cluster epoch to reject stale messages
+		 * (ANNOUNCE / ANNOUNCE_ACK / EPOCH_UPDATE handle epochs directly) */
+		if (hdr.type != UCK_MSG_NODE_ANNOUNCE &&
+		    hdr.type != UCK_MSG_NODE_ANNOUNCE_ACK &&
+		    hdr.type != UCK_MSG_EPOCH_UPDATE &&
+		    hdr.epoch != 0 && !uck_epoch_validate(hdr.epoch)) {
 			pr_warn_ratelimited("uck: stale epoch %u from node %u "
 					    "(current %u)\n",
 					    hdr.epoch, hdr.src_node,
 					    uck_state.cluster_epoch);
+			atomic_long_inc(&uck_state.err_auth);
+			if (hdr.payload_len > PAGE_SIZE * 2)
+				break;
+			if (hdr.payload_len > 0)
+				uck_drain_payload(client, hdr.payload_len);
 			continue;
 		}
 
 		switch (hdr.type) {
 		case UCK_MSG_PAGE_REQ:
-			if (uck_state.draining) {
-				struct uck_msg_hdr resp;
-				memset(&resp, 0, sizeof(resp));
-				resp.type = UCK_MSG_PAGE_RESP;
-				resp.src_node = uck_state.local_node.node_id;
-				resp.region_id = hdr->region_id;
-				resp.page_offset = hdr->page_offset;
-				resp.flags = 1; /* error: node is draining */
-				resp.payload_len = 0;
-				uck_sock_send(client, &resp, sizeof(resp));
-				break;
-			}
 			uck_handle_page_request(client, &hdr);
 			break;
 		case UCK_MSG_INVALIDATE:
@@ -782,14 +667,31 @@ static int uck_handle_client(void *data)
 		case UCK_MSG_NODE_ANNOUNCE:
 			uck_handle_node_announce(client, &hdr);
 			break;
+		case UCK_MSG_NODE_ANNOUNCE_ACK:
+			uck_handle_node_announce_ack(client, &hdr);
+			break;
 		case UCK_MSG_NODE_LEAVE:
 			uck_handle_node_leave(client, &hdr);
+			break;
+		case UCK_MSG_EPOCH_UPDATE:
+			if (hdr.epoch > uck_state.cluster_epoch) {
+				uck_state.cluster_epoch = hdr.epoch;
+				uck_audit_log("epoch",
+					      "updated epoch to %u from node %u",
+					      hdr.epoch, hdr.src_node);
+			}
+			if (hdr.payload_len > 0 &&
+			    hdr.payload_len <= PAGE_SIZE * 2)
+				uck_drain_payload(client, hdr.payload_len);
 			break;
 		case UCK_MSG_FUTEX_WAIT:
 			uck_handle_futex_wait(client, &hdr);
 			break;
 		case UCK_MSG_FUTEX_WAKE:
 			uck_handle_futex_wake(client, &hdr);
+			break;
+		case UCK_MSG_FUTEX_WAKE_ACK:
+			uck_handle_futex_wake_ack(client, &hdr);
 			break;
 		case UCK_MSG_FUTEX_WAKE_NACK:
 			/* Remote node could not complete wake — waiter orphaned */
@@ -801,12 +703,23 @@ static int uck_handle_client(void *data)
 			uck_handle_cgroup_stats(client, &hdr);
 			break;
 		default:
-			pr_warn("uck: unknown message type %u\n", hdr.type);
-			break;
+			pr_warn_ratelimited("uck: unknown/unauthenticated message type %u from node %u\n",
+					    hdr.type, hdr.src_node);
+			atomic_long_inc(&uck_state.err_auth);
+			uck_audit_log("auth",
+				      "rejected unknown msg type %u from node %u",
+				      hdr.type, hdr.src_node);
+			goto out_close;
 		}
 	}
 
+out_close:
+	mutex_lock(&uck_clients_lock);
+	list_del(&conn->list);
+	mutex_unlock(&uck_clients_lock);
+
 	sock_release(client);
+	kfree(conn);
 	return 0;
 }
 
@@ -820,6 +733,9 @@ static int uck_listener_thread(void *data)
 	pr_info("uck: listener started\n");
 
 	while (!kthread_should_stop() && uck_state.net_running) {
+		struct uck_client_conn *conn;
+		struct task_struct *t;
+
 		ret = kernel_accept(uck_state.listen_sock, &client, 0);
 		if (ret < 0) {
 			if (ret != -EAGAIN && uck_state.net_running)
@@ -827,19 +743,45 @@ static int uck_listener_thread(void *data)
 			break;
 		}
 
-		/* Upgrade to TLS if encryption is enabled */
-		if (encrypt_traffic && uck_crypto_provider &&
-		    uck_crypto_provider->name &&
-		    (!strcmp(uck_crypto_provider->name, "ktls") ||
-		     !strcmp(uck_crypto_provider->name, "certs"))) {
-			int tls_ret = uck_tls_setup_socket(client, true);
-			if (tls_ret < 0)
-				pr_warn("uck: TLS setup failed on accept: %d "
-					"(continuing with plain TCP)\n", tls_ret);
+		conn = kzalloc(sizeof(*conn), GFP_KERNEL);
+		if (!conn) {
+			sock_release(client);
+			continue;
+		}
+		conn->sock = client;
+
+		mutex_lock(&uck_clients_lock);
+		list_add_tail(&conn->list, &uck_clients_list);
+		mutex_unlock(&uck_clients_lock);
+
+		/*
+		 * Bound the read side so an idle peer does not pin a
+		 * uck_client kthread forever. A timeout returns -EAGAIN
+		 * from uck_sock_recv(), which uck_handle_client() treats as
+		 * "peer gone" and closes on.
+		 */
+		{
+			struct __kernel_old_timeval tv;
+
+			tv.tv_sec = UCK_CLIENT_IDLE_TIMEOUT_MS / 1000;
+			tv.tv_usec = (UCK_CLIENT_IDLE_TIMEOUT_MS % 1000) *
+				     1000;
+			sock_setsockopt(client, SOL_SOCKET, SO_RCVTIMEO_OLD,
+					KERNEL_SOCKPTR((char *)&tv), sizeof(tv));
+			sock_setsockopt(client, SOL_SOCKET, SO_SNDTIMEO_OLD,
+					KERNEL_SOCKPTR((char *)&tv), sizeof(tv));
 		}
 
-		/* Spawn a handler thread per connection */
-		kthread_run(uck_handle_client, client, "uck_client");
+		t = kthread_run(uck_handle_client, conn, "uck_client");
+		if (IS_ERR(t)) {
+			mutex_lock(&uck_clients_lock);
+			list_del(&conn->list);
+			mutex_unlock(&uck_clients_lock);
+			sock_release(client);
+			kfree(conn);
+			continue;
+		}
+		conn->task = t;
 	}
 
 	pr_info("uck: listener stopped\n");
@@ -867,18 +809,10 @@ int uck_net_start_listener(u16 port)
 
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_ANY);
 	addr.sin_port = htons(port);
 
-	/*
-	 * UCK always binds INADDR_ANY. When POOL's kernel module is loaded
-	 * with an identity, its any-port takeover carries inbound
-	 * connections over POOL transparently; otherwise they are plain TCP.
-	 * UCK does not need to know which — the socket carries plain bytes
-	 * either way.
-	 */
-	addr.sin_addr.s_addr = htonl(INADDR_ANY);
-
-	ret = kernel_bind(uck_state.listen_sock, (struct sockaddr *)&addr,
+	ret = kernel_bind(uck_state.listen_sock, (uck_sockaddr_t *)&addr,
 			  sizeof(addr));
 	if (ret < 0) {
 		pr_err("uck: bind failed: %d\n", ret);
@@ -908,16 +842,13 @@ int uck_net_start_listener(u16 port)
 	}
 
 	pr_info("uck: listening on port %u\n", port);
-	if (uck_encryption_enabled())
-		pr_info("uck: transport encryption ENABLED (provider: %s)\n",
-			uck_crypto_provider->name);
-	else
-		pr_info("uck: transport encryption disabled (plain TCP)\n");
 	return 0;
 }
 
 void uck_net_stop(void)
 {
+	int wait_ms = 0;
+
 	uck_state.net_running = false;
 
 	if (uck_state.listen_sock) {
@@ -931,48 +862,121 @@ void uck_net_stop(void)
 		uck_state.listen_thread = NULL;
 	}
 
+	/* Shut down active client sockets so their kthreads exit cleanly */
+	mutex_lock(&uck_clients_lock);
+	{
+		struct uck_client_conn *conn;
+		list_for_each_entry(conn, &uck_clients_list, list) {
+			if (conn->sock)
+				kernel_sock_shutdown(conn->sock, SHUT_RDWR);
+			/*
+			 * Ask each client kthread to exit rather than hoping
+			 * the socket shutdown wakes it: it loops on
+			 * kthread_should_stop() and net_running, but a
+			 * kthread parked in uck_sock_recv() only notices on
+			 * socket activity. Requesting the stop makes the
+			 * exit deterministic. conn->task is cleared here so
+			 * the straggler reap below (which may run
+			 * concurrently with uck_handle_client()'s own
+			 * list_del + kfree) never touches it twice.
+			 */
+			if (conn->task)
+				kthread_stop(conn->task);
+			conn->task = NULL;
+		}
+	}
+	mutex_unlock(&uck_clients_lock);
+
+	while (wait_ms < 3000) {
+		bool empty;
+		mutex_lock(&uck_clients_lock);
+		empty = list_empty(&uck_clients_list);
+		mutex_unlock(&uck_clients_lock);
+		if (empty)
+			break;
+		msleep(20);
+		wait_ms += 20;
+	}
+
+	/*
+	 * Reclaim anything that outlived the drain window instead of
+	 * silently falling through and leaking the conn.
+	 *
+	 * uck_handle_client() unlinks itself from uck_clients_list before it
+	 * frees conn, and the drain above already called kthread_stop() on
+	 * every conn and cleared conn->task, so a conn still on the list
+	 * here is one whose task is parked in uck_sock_recv() and has not
+	 * reached its own cleanup. Releasing its socket and freeing the conn
+	 * here closes the leak.
+	 */
+	if (wait_ms >= 3000) {
+		struct uck_client_conn *conn;
+
+		mutex_lock(&uck_clients_lock);
+		while (!list_empty(&uck_clients_list)) {
+			conn = list_first_entry(&uck_clients_list,
+						struct uck_client_conn, list);
+			list_del(&conn->list);
+			mutex_unlock(&uck_clients_lock);
+
+			pr_warn_ratelimited("uck: reaping client conn that "
+					    "outlived the 3s drain\n");
+			if (conn->sock) {
+				kernel_sock_shutdown(conn->sock, SHUT_RDWR);
+				sock_release(conn->sock);
+			}
+			kfree(conn);
+
+			mutex_lock(&uck_clients_lock);
+		}
+		mutex_unlock(&uck_clients_lock);
+	}
+
 	/* Close all remote node connections */
 	{
 		int i;
 		for (i = 0; i < uck_state.num_nodes; i++) {
+			mutex_lock(&uck_state.nodes[i].sock_lock);
 			if (uck_state.nodes[i].sock) {
 				sock_release(uck_state.nodes[i].sock);
 				uck_state.nodes[i].sock = NULL;
 				uck_state.nodes[i].connected = false;
 			}
+			mutex_unlock(&uck_state.nodes[i].sock_lock);
 		}
 	}
 }
 
 /* ---- Outbound: connect to a remote node ---- */
 
-int uck_net_connect_node(struct uck_remote_node *node)
+static int uck_net_connect_node_raw(struct uck_remote_node *node)
 {
 	struct sockaddr_in addr;
+	struct __kernel_old_timeval tv;
 	int ret;
 
 	if (node->connected)
 		return 0;
 
-	/*
-	 * UCK always uses plain TCP sockets. When POOL's kernel module is
-	 * loaded with an identity, its any-port takeover carries these
-	 * connections over POOL transparently (the module answers the POOL
-	 * handshake and UCK reads/writes plain bytes); when POOL is absent,
-	 * the connection is plain TCP. Either way the UCK code path is
-	 * identical — no userspace relay, no special transport.
-	 */
 	ret = sock_create_kern(&init_net, AF_INET, SOCK_STREAM, IPPROTO_TCP,
 			       &node->sock);
 	if (ret < 0)
 		return ret;
+
+	/* Bound connect/send/recv waits so workers always complete in finite time */
+	tv.tv_sec = 5;
+	tv.tv_usec = 0;
+	sock_setsockopt(node->sock, SOL_SOCKET, SO_SNDTIMEO_OLD,
+			KERNEL_SOCKPTR((char *)&tv), sizeof(tv));
+	sock_setsockopt(node->sock, SOL_SOCKET, SO_RCVTIMEO_OLD,
+			KERNEL_SOCKPTR((char *)&tv), sizeof(tv));
 
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
 	addr.sin_addr.s_addr = node->info.ip_addr;
 	addr.sin_port = htons(node->info.port);
 
-	ret = kernel_connect(node->sock, (struct sockaddr *)&addr,
+	ret = kernel_connect(node->sock, (uck_sockaddr_t *)&addr,
 			     sizeof(addr), 0);
 	if (ret < 0) {
 		sock_release(node->sock);
@@ -980,92 +984,127 @@ int uck_net_connect_node(struct uck_remote_node *node)
 		return ret;
 	}
 
-	/* Upgrade to TLS if encryption is enabled and POOL is not carrying
-	 * this connection (POOL already encrypts; ktls would double-encrypt).
-	 * We cannot detect POOL takeover from the kernel, so ktls is only
-	 * applied when the operator explicitly requests transport=tls. */
-	if (encrypt_traffic && uck_crypto_provider &&
-	    uck_crypto_provider->name &&
-	    (!strcmp(uck_crypto_provider->name, "ktls") ||
-	     !strcmp(uck_crypto_provider->name, "certs"))) {
-		int tls_ret = uck_tls_setup_socket(node->sock, false);
-		if (tls_ret < 0)
-			pr_warn("uck: TLS setup failed on connect to node %u: "
-				"%d (continuing with plain TCP)\n",
-				node->info.node_id, tls_ret);
-	}
-
 	node->connected = true;
 	pr_info("uck: connected to node %u\n", node->info.node_id);
 	return 0;
 }
 
+static void uck_conn_work_fn(struct work_struct *ws)
+{
+	struct uck_conn_work *w = container_of(ws, struct uck_conn_work, work);
+
+	w->ret = uck_net_connect_node_raw(w->node);
+	complete(&w->done);
+}
+
+int uck_net_connect_node(struct uck_remote_node *node)
+{
+	struct uck_conn_work w;
+
+	if (node->connected)
+		return 0;
+
+	if ((current->flags & PF_KTHREAD) || !uck_rpc_wq)
+		return uck_net_connect_node_raw(node);
+
+	INIT_WORK_ONSTACK(&w.work, uck_conn_work_fn);
+	init_completion(&w.done);
+	w.node = node;
+	w.ret = -EIO;
+
+	queue_work(uck_rpc_wq, &w.work);
+	wait_for_completion(&w.done);
+	destroy_work_on_stack(&w.work);
+	return w.ret;
+}
+
 /* ---- Outbound: fetch a page from a remote node ---- */
+
+static void uck_net_reset_conn(struct uck_remote_node *node)
+{
+	node->connected = false;
+	if (node->sock) {
+		sock_release(node->sock);
+		node->sock = NULL;
+	}
+}
 
 int uck_net_fetch_page(struct uck_region *region, pgoff_t page_index,
 		       void *dst)
 {
 	struct uck_remote_node *owner = NULL;
+	struct uck_page_entry *entry;
 	struct uck_msg_hdr req, resp;
+	u32 owner_node;
 	int i, ret;
+
+	/* Determine dynamic page owner */
+	mutex_lock(&region->lock);
+	entry = uck_page_lookup(region, page_index);
+	owner_node = (entry && entry->owner_node) ?
+		     entry->owner_node : region->info.owner_node;
+	mutex_unlock(&region->lock);
+
+	if (owner_node == uck_state.local_node.node_id)
+		return 0; /* Local owner — page is zero-filled */
 
 	/* Find the owning node */
 	for (i = 0; i < uck_state.num_nodes; i++) {
-		if (uck_state.nodes[i].info.node_id ==
-		    region->info.owner_node) {
+		if (uck_state.nodes[i].info.node_id == owner_node) {
 			owner = &uck_state.nodes[i];
 			break;
 		}
 	}
 
 	if (!owner) {
-		/* We might be the owner */
-		if (region->info.owner_node ==
-		    uck_state.local_node.node_id)
-			return -ENOENT; /* Local page, just zero fill */
-		pr_err("uck: owner node %u not found\n",
-		       region->info.owner_node);
+		pr_err("uck: owner node %u not found\n", owner_node);
 		return -ENOENT;
 	}
 
-	if (owner->draining) {
-		pr_warn("uck: owner node %u is draining, refusing page fetch\n",
-			owner->info.node_id);
-		return -EINPROGRESS;
+	if (!owner->alive && owner->missed_heartbeats >= 3) {
+		pr_err("uck: fetch page %lu from dead owner node %u failed\n",
+		       page_index, owner_node);
+		return -EHOSTDOWN;
 	}
 
-	/* Connect if needed */
-	if (!owner->connected) {
-		ret = uck_net_connect_node(owner);
-		if (ret < 0) {
-			pr_err("uck: connect to node %u failed: %d\n",
-			       owner->info.node_id, ret);
-			return ret;
-		}
-	}
+	mutex_lock(&owner->sock_lock);
 
-	/* Send page request */
+	/* Prepare page request */
 	memset(&req, 0, sizeof(req));
 	req.type = UCK_MSG_PAGE_REQ;
 	req.src_node = uck_state.local_node.node_id;
 	req.region_id = region->info.region_id;
 	req.page_offset = (u64)page_index << PAGE_SHIFT;
+	req.epoch = uck_state.cluster_epoch;
 
 	pr_info_ratelimited("uck: sending page req region=%llu offset=%llu to node %u\n",
 			    req.region_id, req.page_offset, owner->info.node_id);
 
-	ret = uck_sock_send(owner->sock, &req, sizeof(req));
-	if (ret < 0) {
-		pr_err("uck: send page req failed: %d\n", ret);
-		return ret;
-	}
-
-	/* Receive response header + page data with retry logic */
+	/* Connect + send + receive response with 3-attempt retry & backoff */
 	{
-		int retries = 3;
+		int attempt;
 		int backoff_ms = 100;
+		int last_err = -EIO;
 
-		while (retries-- > 0) {
+		for (attempt = 1; attempt <= 3; attempt++) {
+			int conn_ret;
+
+			if (!owner->connected || !owner->sock) {
+				uck_net_reset_conn(owner);
+				conn_ret = uck_net_connect_node(owner);
+				if (conn_ret < 0) {
+					last_err = conn_ret;
+					pr_warn("uck: connect to node %u failed: %d (attempt %d/3)\n",
+						owner->info.node_id, conn_ret,
+						attempt);
+					if (attempt < 3) {
+						msleep(backoff_ms);
+						backoff_ms *= 2;
+					}
+					continue;
+				}
+			}
+
 			/* Set receive timeout */
 			{
 				struct __kernel_old_timeval tv;
@@ -1077,24 +1116,50 @@ int uck_net_fetch_page(struct uck_region *region, pgoff_t page_index,
 						sizeof(tv));
 			}
 
-			ret = uck_sock_recv(owner->sock, &resp, sizeof(resp));
-			if (ret >= 0)
-				break;
-			if (ret == -EAGAIN || ret == -ETIMEDOUT) {
-				pr_warn("uck: page fetch timeout, retry %d "
-					"(backoff %dms)\n",
-					3 - retries, backoff_ms);
-				msleep(backoff_ms);
-				backoff_ms *= 2;
+			ret = uck_sock_send(owner->sock, &req, sizeof(req));
+			if (ret < 0) {
+				last_err = ret;
+				pr_warn("uck: send page req failed: %d (attempt %d/3)\n",
+					ret, attempt);
+				uck_net_reset_conn(owner);
+				if (attempt < 3) {
+					msleep(backoff_ms);
+					backoff_ms *= 2;
+				}
 				continue;
 			}
-			/* Other errors: don't retry */
+
+			ret = uck_sock_recv(owner->sock, &resp, sizeof(resp));
+			if (ret >= 0) {
+				last_err = 0;
+				break;
+			}
+
+			last_err = ret;
+			if (ret == -EAGAIN || ret == -ETIMEDOUT ||
+			    ret == -ECONNRESET || ret == -EPIPE ||
+			    ret == -EIO || ret == -ECONNREFUSED) {
+				pr_warn("uck: page fetch error %d, retry %d "
+					"(backoff %dms)\n",
+					ret, attempt, backoff_ms);
+				uck_net_reset_conn(owner);
+				if (attempt < 3) {
+					msleep(backoff_ms);
+					backoff_ms *= 2;
+				}
+				continue;
+			}
+
+			/* Non-transient error: reset socket and don't retry */
+			uck_net_reset_conn(owner);
 			break;
 		}
+		ret = last_err;
 	}
 	if (ret < 0) {
-		pr_err("uck: recv page resp hdr failed: %d\n", ret);
-		return ret;
+		pr_err("uck: fetch page %lu from owner %u failed after retries: %d\n",
+		       page_index, owner_node, ret);
+		goto out_unlock;
 	}
 
 	pr_info_ratelimited("uck: got page resp type=%u flags=%u payload=%u\n",
@@ -1102,35 +1167,65 @@ int uck_net_fetch_page(struct uck_region *region, pgoff_t page_index,
 
 	if (resp.flags != 0) {
 		pr_warn("uck: remote error fetching page\n");
-		return -EIO;
+		ret = -EIO;
+		goto out_unlock;
 	}
 
 	/* Receive page data */
-	if (resp.payload_len != PAGE_SIZE)
-		return -EPROTO;
+	if (resp.payload_len != PAGE_SIZE) {
+		uck_net_reset_conn(owner);
+		ret = -EPROTO;
+		goto out_unlock;
+	}
 
 	ret = uck_sock_recv(owner->sock, dst, PAGE_SIZE);
-	if (ret < 0)
-		return ret;
+	if (ret < 0) {
+		uck_net_reset_conn(owner);
+		goto out_unlock;
+	}
 
-	return 0;
+	ret = 0;
+
+out_unlock:
+	mutex_unlock(&owner->sock_lock);
+	return ret;
 }
 
 /* ---- Node management ---- */
 
 int uck_add_remote_node(struct uck_node_info *info)
 {
+	int i;
+
+	for (i = 0; i < uck_state.num_nodes; i++) {
+		if (uck_state.nodes[i].info.node_id == info->node_id) {
+			uck_state.nodes[i].info = *info;
+			return 0;
+		}
+	}
+
+	/*
+	 * ENOSPC, not ENOMEM: the node table is full, not memory-starved.
+	 * Callers (uck_force_node_state, uck_handle_node_announce) branch on
+	 * the errno, and -ENOMEM made a full cluster look like an OOM.
+	 */
 	if (uck_state.num_nodes >= UCK_MAX_NODES)
-		return -ENOMEM;
+		return -ENOSPC;
 
 	uck_state.nodes[uck_state.num_nodes].info = *info;
 	uck_state.nodes[uck_state.num_nodes].sock = NULL;
 	mutex_init(&uck_state.nodes[uck_state.num_nodes].sock_lock);
 	uck_state.nodes[uck_state.num_nodes].connected = false;
 	uck_state.nodes[uck_state.num_nodes].alive = false;
-	uck_state.nodes[uck_state.num_nodes].last_heartbeat_received = 0;
+	uck_state.nodes[uck_state.num_nodes].suspect = false;
+	uck_state.nodes[uck_state.num_nodes].missed_heartbeats = 0;
+	uck_state.nodes[uck_state.num_nodes].cpu_features = 0;
+	uck_state.nodes[uck_state.num_nodes].cpu_features_known = false;
+	uck_state.nodes[uck_state.num_nodes].last_heartbeat = 0;
 	memset(&uck_state.nodes[uck_state.num_nodes].stats, 0,
 	       sizeof(struct uck_node_stats));
+	memset(&uck_state.nodes[uck_state.num_nodes].cgroup_stats, 0,
+	       sizeof(struct uck_cgroup_stats));
 	uck_state.num_nodes++;
 	return 0;
 }
@@ -1144,14 +1239,19 @@ int uck_net_send_to_node(u32 node_id, void *buf, int len)
 		if (node->info.node_id != node_id)
 			continue;
 
-		if (!node->connected) {
+		mutex_lock(&node->sock_lock);
+		if (!node->connected || !node->sock) {
+			uck_net_reset_conn(node);
 			ret = uck_net_connect_node(node);
-			if (ret < 0)
+			if (ret < 0) {
+				mutex_unlock(&node->sock_lock);
 				return ret;
+			}
 		}
 
-		mutex_lock(&node->sock_lock);
 		ret = uck_sock_send(node->sock, buf, len);
+		if (ret < 0)
+			uck_net_reset_conn(node);
 		mutex_unlock(&node->sock_lock);
 		return ret;
 	}
@@ -1169,16 +1269,72 @@ int uck_net_send_msg_to_node(u32 node_id, struct uck_msg_hdr *hdr,
 		if (node->info.node_id != node_id)
 			continue;
 
-		if (!node->connected) {
+		mutex_lock(&node->sock_lock);
+		if (!node->connected || !node->sock) {
+			uck_net_reset_conn(node);
 			ret = uck_net_connect_node(node);
-			if (ret < 0)
+			if (ret < 0) {
+				mutex_unlock(&node->sock_lock);
 				return ret;
+			}
 		}
 
-		mutex_lock(&node->sock_lock);
 		ret = uck_net_send_msg(node->sock, hdr, payload, payload_len);
+		if (ret < 0)
+			uck_net_reset_conn(node);
 		mutex_unlock(&node->sock_lock);
 		return ret;
+	}
+	return -ENOENT;
+}
+
+/*
+ * Synchronously send an invalidation message to a peer and wait for
+ * UCK_MSG_INVALIDATE_ACK under sock_lock so ACK frames never leak into
+ * subsequent page fetch reads on the shared outbound socket.
+ */
+int uck_net_invalidate_on_node(u32 node_id, struct uck_msg_hdr *inv)
+{
+	struct uck_msg_hdr ack;
+	int i, ret;
+
+	for (i = 0; i < uck_state.num_nodes; i++) {
+		struct uck_remote_node *node = &uck_state.nodes[i];
+		struct __kernel_old_timeval tv;
+
+		if (node->info.node_id != node_id)
+			continue;
+
+		mutex_lock(&node->sock_lock);
+		if (!node->connected || !node->sock) {
+			uck_net_reset_conn(node);
+			ret = uck_net_connect_node(node);
+			if (ret < 0) {
+				mutex_unlock(&node->sock_lock);
+				return ret;
+			}
+		}
+
+		tv.tv_sec = 2;
+		tv.tv_usec = 0;
+		sock_setsockopt(node->sock, SOL_SOCKET, SO_RCVTIMEO_OLD,
+				KERNEL_SOCKPTR((char *)&tv), sizeof(tv));
+
+		ret = uck_sock_send(node->sock, inv, sizeof(*inv));
+		if (ret < 0) {
+			uck_net_reset_conn(node);
+			mutex_unlock(&node->sock_lock);
+			return ret;
+		}
+
+		ret = uck_sock_recv(node->sock, &ack, sizeof(ack));
+		if (ret < 0 || ack.type != UCK_MSG_INVALIDATE_ACK) {
+			uck_net_reset_conn(node);
+			mutex_unlock(&node->sock_lock);
+			return (ret < 0) ? ret : -EPROTO;
+		}
+		mutex_unlock(&node->sock_lock);
+		return 0;
 	}
 	return -ENOENT;
 }

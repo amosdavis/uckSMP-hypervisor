@@ -1,0 +1,162 @@
+.TH UCK_SMP 1 "2026" "ucksmp" "UCK SMP Hypervisor"
+.SH NAME
+uck_smp, uck_run, uck_test, uck_restore, uck_execd, uck_netd \- UCK SMP
+Hypervisor userspace programs
+.SH SYNOPSIS
+.B uck_smp
+\fIprogram\fR [\fIargs\fR...]
+.PP
+.B uck_run
+[\fB\-n\fR \fInode\fR] [\fB\-p\fR \fIN\fR] \fIcommand\fR
+.PP
+.B uck_run
+\fIjobs\fR | \fIwait\fR \fIjob_id\fR
+.PP
+.B uck_test
+\fBread\fR | \fBwrite\fR \fInode_id\fR
+.PP
+.B uck_restore
+[\fB\-\-validate\-only\fR [\fIstate_file\fR] | \fB\-\-test\-seccomp\fR \fIsyscall\fR]
+.PP
+.B uck_execd
+.PP
+.B uck_netd
+[\fB\-l\fR \fIport\fR] [\fB\-b\fR \fIHOST:PORT\fR] [\fB\-k\fR \fIsecret\fR] [\fB\-d\fR]
+.SH DESCRIPTION
+.B uck_smp
+registers the calling process for SMP mode with
+.BR UCK_IOC_ENABLE_SMP
+and then exec's
+.IR program .
+Every
+.BR fork (2)
+or
+.BR clone (2)
+the program makes afterwards is intercepted by the kernel module and may be
+placed on a different cluster node, so a single-node program behaves like a
+multi-node one without being rewritten.
+.PP
+.B uck_run
+submits commands to the cluster with
+.BR UCK_IOC_REMOTE_EXEC .
+With
+.BR \-n
+the command goes to that node; with
+.BR \-p
+.N N
+copies are submitted in parallel across the cluster; with neither, the least
+loaded node is chosen.
+.B uck_run jobs
+lists the job table and
+.B uck_run wait
+polls a job until it reports DONE or FAILED, exiting with the job's exit code.
+.PP
+.B uck_test
+exercises shared memory across two nodes on region 1 (64 MB): the owner writes
+a pattern and times the write, the other node reads it back through remote page
+faults, checks every word and reports mismatches.  The
+.I node_id
+argument selects which side of the exchange this node plays.
+.PP
+.B uck_restore
+is invoked by the kernel module through
+.BR call_usermodehelper
+after a process has been migrated in.  It reads the serialized state from
+.IR /run/uck/uck_migrate_state ,
+rebuilds the process, applies a seccomp\-bpf filter, and resumes at the saved
+instruction pointer.
+.B \-\-validate\-only
+checks a state file without restoring it, and
+.B \-\-test\-seccomp
+verifies that the filter blocks a given syscall.
+.PP
+.B uck_execd
+polls the kernel with
+.BR UCK_IOC_EXECD_POLL
+for queued remote jobs, forks each one as the requesting uid/gid, and reports
+the exit code back.  Running jobs in userspace keeps them out of the kernel
+TCB.  It takes no options; every job comes from the kernel.
+.PP
+.B uck_netd
+is the authenticated proxy in front of the kernel's UCK listener.  It accepts
+UCKT connections (an HMAC\-SHA256 handshake over a shared pre-shared key),
+relays the payload through an HMAC\-SHA256 CTR stream cipher, and forwards
+plaintext UCK frames to the local kernel socket.  Unauthenticated peers are
+dropped without touching the kernel.  Despite the
+.BR tls_enabled
+module parameter there is no TLS in this path \- the wire format is
+HMAC\-authenticated and XOR\-stream encrypted, not a TLS session.
+.SH OPTIONS
+.TP
+.BR \-n ", " \-\-node " " \fIN\fR
+.BR uck_run :
+run on node
+.IR N
+(0 or omitted means auto-select the least loaded node).
+.TP
+.BR \-p ", " \-\-parallel " " \fIN\fR
+.BR uck_run :
+submit
+.I N
+copies in parallel across the cluster.
+.TP
+.BR \-l ", " \-\-listen " " \fIPORT\fR
+.BR uck_netd :
+proxy listen port (default 9998).
+.TP
+.BR \-b ", " \-\-backend " " \fIHOST:PORT\fR
+.BR uck_netd :
+kernel listener target (default 127.0.0.1:9999).
+.TP
+.BR \-k ", " \-\-psk " " \fISECRET\fR
+.BR uck_netd :
+pre-shared key for the handshake and stream cipher.  Should match the module's
+.B cluster_secret
+parameter so heartbeat HMACs and proxy handshakes agree.
+.TP
+.B \-d, \-\-daemon
+.BR uck_netd :
+detach with
+.BR daemon (3).
+Without it, stdout stays on the inherited descriptor, which is what
+.BR uck\-netd.service (5)
+relies on.
+.TP
+.BR \-h ", " \-\-help
+Print usage and exit.
+.SH FILES
+.TP
+.I /dev/uck
+Character device of the
+.BR uck (4)
+module.
+.TP
+.I /run/uck/uck_migrate_state
+Serialized migration state written by the source node and read by
+.BR uck_restore .
+.TP
+.I /etc/default/uckd ,
+.IR /etc/default/uck\-netd
+Configuration for
+.BR uckd.service (5)
+and
+.BR uck\-netd.service (5).
+.SH NOTES
+.BR uckctl (8)
+submits jobs to the cluster;
+.B uck_run
+submits them and can additionally wait for the result.
+.PP
+Job execution goes through
+.BR sh (1)
+\-\c
+.BR \-c ,
+so a command line is shell-interpreted and quoting is the caller's problem.
+.PP
+Migration currently checkpoints x86\-64 register state only; the arm64 and
+riscv hardware abstraction layers exist and compile, but no architecture-
+specific checkpoint has been implemented for them.
+.SH SEE ALSO
+.BR uckctl (8),
+.BR uckd (8),
+.BR uck (4)

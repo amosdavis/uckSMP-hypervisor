@@ -1,0 +1,13 @@
+PACKAGE_NAME="ucksmp"
+# TEMPLATE - generated into the DKMS source tree as dkms.conf by debian/rules
+# and by scripts/build-deb.sh.  @VERSION@ is substituted from the VERSION file
+# at the repository root, the single source of truth for the version.
+#
+# Do not build against this file directly: dkms reads dkms.conf out of the
+# installed source tree, where PACKAGE_VERSION must name that tree.
+PACKAGE_VERSION="@VERSION@"
+AUTOINSTALL="yes"
+MAKE="make KDIR=/lib/modules/${kernelver}/build"
+CLEAN="make KDIR=/lib/modules/${kernelver}/build clean"
+BUILT_MODULE_NAME="uck"
+DEST_MODULE_LOCATION="/extra"

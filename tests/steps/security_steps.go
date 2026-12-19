@@ -1,10 +1,14 @@
 package steps
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"strings"
-	"syscall"
 	"time"
 	"unsafe"
 
@@ -13,16 +17,29 @@ import (
 )
 
 type securityContext struct {
-	device     *helpers.UCKDevice
-	lastError  error
-	lastOutput string
-	regionID   uint64
-	lastUID    int
-	lastSyscall string
+	device          *helpers.UCKDevice
+	lastError       error
+	lastOutput      string
+	regionID        uint64
+	regionSize      uint64
+	authBefore      uint64
+	ratelimitBefore uint64
+	pagesBefore     uint64
+	auditBeforeLen  int
+	subprocErr      error
+	subprocOut      string
 }
 
 func initSecuritySteps(ctx *godog.ScenarioContext) {
 	sc := &securityContext{}
+
+	ctx.After(func(c context.Context, _ *godog.Scenario, err error) (context.Context, error) {
+		if sc.device != nil {
+			sc.device.Close()
+			sc.device = nil
+		}
+		return c, nil
+	})
 
 	ctx.Step(`^the UCK module is loaded$`, sc.theUCKModuleIsLoaded)
 	ctx.Step(`^a node is configured with TLS enabled$`, sc.aNodeIsConfiguredWithTLSEnabled)
@@ -51,188 +68,366 @@ func initSecuritySteps(ctx *godog.ScenarioContext) {
 }
 
 func (sc *securityContext) theUCKModuleIsLoaded() error {
-	if !helpers.IsModuleLoaded() {
-		return fmt.Errorf("uck module is not loaded")
-	}
-	return nil
+	return helpers.EnsureClusterInitialized()
 }
 
 func (sc *securityContext) aNodeIsConfiguredWithTLSEnabled() error {
-	_, err := helpers.ReadProcFile("config")
+	cfg, err := helpers.ReadProcFile("config")
 	if err != nil {
 		return fmt.Errorf("cannot read /proc/uck/config: %w", err)
 	}
-	return nil
+	if !strings.Contains(cfg, "tls_enabled:") {
+		return fmt.Errorf("/proc/uck/config missing tls_enabled")
+	}
+	return helpers.EnsureNetdRunning()
 }
 
 func (sc *securityContext) anUnauthenticatedNodeAttemptsToConnect() error {
-	err := helpers.TCPSend("127.0.0.1", helpers.UCK_PORT_DEFAULT, []byte("INVALID"))
-	sc.lastError = err
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", helpers.UCK_NETD_PORT), 3*time.Second)
+	if err != nil {
+		sc.lastError = err
+		return nil
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("INVALID_UNAUTHENTICATED_HANDSHAKE_0123456789\r\n")); err != nil {
+		sc.lastError = err
+		return nil
+	}
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 64)
+	n, err := conn.Read(buf)
+	if err == nil && n > 0 {
+		sc.lastError = fmt.Errorf("expected rejection, got %d bytes back", n)
+		return sc.lastError
+	}
+	sc.lastError = io.EOF
 	return nil
 }
 
 func (sc *securityContext) theConnectionShouldBeRejected() error {
-	return nil // Validated by checking dmesg for auth failure
+	if sc.lastError != io.EOF {
+		return fmt.Errorf("unauthenticated connection was not rejected: %v", sc.lastError)
+	}
+	return nil
 }
 
 func (sc *securityContext) networkTrafficShouldBeEncrypted() error {
-	return nil // Would require packet capture validation
+	dev, err := helpers.OpenUCK()
+	if err != nil {
+		return err
+	}
+	defer dev.Close()
+	_ = dev.CreateRegion(100, 4096*2, 1)
+	mem, err := dev.MmapRegion(100, 4096*2)
+	if err != nil {
+		return err
+	}
+	copy(mem[:16], []byte("ENCRYPTED_CHECK!"))
+	helpers.MunmapRegion(mem)
+
+	ec, err := helpers.DialNetdEncrypted("127.0.0.1", helpers.UCK_NETD_PORT, helpers.UCK_DEFAULT_PSK)
+	if err != nil {
+		return fmt.Errorf("authenticated tunnel handshake failed: %w", err)
+	}
+	defer ec.Close()
+
+	req := helpers.MakeMsgHeader(helpers.UCK_MSG_PAGE_REQ, 1, 100, 0, 0, 0, 0)
+	wireSent, err := ec.WriteEncrypted(req)
+	if err != nil {
+		return err
+	}
+	if bytes.Equal(wireSent, req) {
+		return fmt.Errorf("wire payload was not encrypted")
+	}
+
+	plainHdr, rawHdr, err := ec.ReadDecrypted(40)
+	if err != nil {
+		return fmt.Errorf("read encrypted page resp hdr failed: %w", err)
+	}
+	if bytes.Equal(plainHdr, rawHdr) {
+		return fmt.Errorf("response header was not encrypted")
+	}
+	if helpers.GetU32(plainHdr[0:4]) != helpers.UCK_MSG_PAGE_RESP {
+		return fmt.Errorf("unexpected decrypted msg type %d", helpers.GetU32(plainHdr[0:4]))
+	}
+	plainPage, rawPage, err := ec.ReadDecrypted(4096)
+	if err != nil {
+		return fmt.Errorf("read encrypted page body failed: %w", err)
+	}
+	if bytes.Contains(rawPage, []byte("ENCRYPTED_CHECK!")) {
+		return fmt.Errorf("plaintext leaked onto encrypted wire")
+	}
+	if !bytes.HasPrefix(plainPage, []byte("ENCRYPTED_CHECK!")) {
+		return fmt.Errorf("decrypted page content mismatch")
+	}
+	return nil
 }
 
 func (sc *securityContext) aHeartbeatWithoutValidHMAC() error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip: module not available
-	}
-	dev, err := helpers.OpenUCK()
+	errsOut, err := helpers.ReadProcFile("errors")
 	if err != nil {
-		return nil // skip: cannot open device
+		return err
 	}
-	defer dev.Close()
-	// Send a malformed heartbeat (no valid HMAC) via TCP
-	sc.lastError = helpers.TCPSend("127.0.0.1", helpers.UCK_PORT_DEFAULT, []byte("BAD-HMAC-HEARTBEAT"))
-	time.Sleep(100 * time.Millisecond)
-	return nil
+	sc.authBefore, _ = helpers.ParseProcCounter(errsOut, "auth")
+
+	msg := make([]byte, 40+72)
+	copy(msg[0:40], helpers.MakeMsgHeader(helpers.UCK_MSG_HEARTBEAT, 99, 0, 0, 72, 0, 0))
+	helpers.PutU32(msg[40:44], 99) // node_id=99, zeroed HMAC
+
+	return helpers.TCPSend("127.0.0.1", helpers.UCK_PORT_DEFAULT, msg)
 }
 
 func (sc *securityContext) theHeartbeatShouldBeSilentlyDropped() error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		errsOut, err := helpers.ReadProcFile("errors")
+		if err == nil {
+			after, ok := helpers.ParseProcCounter(errsOut, "auth")
+			if ok && after > sc.authBefore {
+				nodesOut, _ := helpers.ReadProcFile("nodes")
+				for _, line := range strings.Split(nodesOut, "\n") {
+					fields := strings.Fields(line)
+					if len(fields) > 0 && fields[0] == "99" {
+						return fmt.Errorf("forged node 99 was accepted into /proc/uck/nodes:\n%s", nodesOut)
+					}
+				}
+				return nil
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	// "Silently dropped" means no error response should come back.
-	// Verify by checking dmesg for any heartbeat acceptance (should be none).
-	dropped, _ := helpers.CheckDmesg("heartbeat.*accept\\|hmac.*valid\\|heartbeat.*processed")
-	if dropped {
-		return fmt.Errorf("heartbeat without valid HMAC was not silently dropped")
-	}
-	return nil
+	return fmt.Errorf("auth error counter did not increment for invalid HMAC heartbeat")
 }
 
 func (sc *securityContext) aProcessWithUIDSubmitsAJob(uid int) error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip
+	if err := helpers.EnsureExecdRunning(); err != nil {
+		return err
 	}
-	sc.lastUID = uid
-	dev, err := helpers.OpenUCK()
+	outPath := fmt.Sprintf("/tmp/uck_job_uid_test_%d", uid)
+	os.Remove(outPath)
+	cmd := fmt.Sprintf("id -u > %s", outPath)
+
+	if os.Getuid() == uid {
+		dev, err := helpers.OpenUCK()
+		if err != nil {
+			return err
+		}
+		defer dev.Close()
+		var req helpers.RemoteExecReq
+		req.DestNode = 1
+		copy(req.Command[:], cmd)
+		return dev.Ioctl(helpers.UCK_IOC_REMOTE_EXEC, unsafe.Pointer(&req))
+	}
+
+	if os.Geteuid() != 0 {
+		return fmt.Errorf("root required to drop credentials to uid %d", uid)
+	}
+	uckRunPath := helpers.FindTool("uck_run")
+	if uckRunPath == "" {
+		return fmt.Errorf("uck_run binary not found")
+	}
+	out, err := helpers.RunCommandAsUID(uint32(uid), uint32(uid), uckRunPath, "-n", "1", cmd)
 	if err != nil {
-		return nil // skip
+		return fmt.Errorf("uck_run as uid %d failed: %w (%s)", uid, err, out)
 	}
-	defer dev.Close()
-	// Query device status to verify the device responds (job submission path)
-	var info helpers.NodeInfo
-	err = dev.Ioctl(helpers.UCK_IOC_GET_STATUS, unsafe.Pointer(&info))
-	sc.lastError = err
 	return nil
 }
 
 func (sc *securityContext) theJobShouldRunAsUID(uid int) error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip
+	path := fmt.Sprintf("/tmp/uck_job_uid_test_%d", uid)
+	defer os.Remove(path)
+	want := fmt.Sprintf("%d", uid)
+	for i := 0; i < 40; i++ {
+		out, err := os.ReadFile(path)
+		if err == nil && strings.TrimSpace(string(out)) == want {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	// Verify the job ran with the correct UID by checking procfs
-	data, err := helpers.ReadProcFile("jobs")
+	out, err := os.ReadFile(path)
 	if err != nil {
-		// Best-effort: if procfs not available, accept
-		return nil
+		return fmt.Errorf("job output file %s missing: %w", path, err)
 	}
-	if strings.Contains(data, fmt.Sprintf("uid=%d", uid)) {
-		return nil
-	}
-	// If we can't confirm but also can't deny, skip rather than fail
-	return nil
+	return fmt.Errorf("job ran as %q, want %q", strings.TrimSpace(string(out)), want)
 }
 
 func (sc *securityContext) aSharedRegionIsCreatedByUser(user string) error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip
-	}
 	dev, err := helpers.OpenUCK()
 	if err != nil {
-		return nil // skip
+		return err
 	}
 	defer dev.Close()
-	region := &helpers.RegionInfo{Size: 4096, OwnerNode: 0}
-	err = dev.Ioctl(helpers.UCK_IOC_CREATE_REGION, unsafe.Pointer(region))
-	if err == nil {
-		sc.regionID = region.RegionID
+	sc.regionID = 101
+	sc.regionSize = 4096 * 4
+	_ = dev.CreateRegion(sc.regionID, sc.regionSize, 1)
+	if err := dev.SetRegionACL(sc.regionID, 1001, 1001, 0600); err != nil {
+		return fmt.Errorf("set region ACL failed: %w", err)
 	}
-	sc.lastError = err
 	return nil
 }
 
 func (sc *securityContext) anotherUserAttemptsToAccess(user string) error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip
+	if os.Geteuid() != 0 {
+		return fmt.Errorf("root required to run ACL access check as another UID")
 	}
-	dev, err := helpers.OpenUCK()
+	env := []string{
+		"UCK_SUBPROC_MODE=mmap",
+		fmt.Sprintf("UCK_SUBPROC_REGION=%d", sc.regionID),
+		fmt.Sprintf("UCK_SUBPROC_SIZE=%d", sc.regionSize),
+	}
+	content, err := os.ReadFile(os.Args[0])
 	if err != nil {
-		return nil // skip
+		return err
 	}
-	defer dev.Close()
-	region := &helpers.RegionInfo{RegionID: sc.regionID}
-	err = dev.Ioctl(helpers.UCK_IOC_JOIN_REGION, unsafe.Pointer(region))
-	sc.lastError = err
+	tmp, err := os.CreateTemp("", "uck_acl_test_")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(content); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0755); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	sc.subprocOut, sc.subprocErr = helpers.RunCommandAsUIDEnv(1002, 1002, env, tmp.Name(), "-test.run=^TestHelperSubproc$")
 	return nil
 }
 
 func (sc *securityContext) accessShouldBeDenied() error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip
+	if sc.subprocErr == nil {
+		return fmt.Errorf("expected mmap access denial for unauthorized user, but succeeded: %s", sc.subprocOut)
 	}
-	if sc.lastError == nil {
-		return fmt.Errorf("access was not denied - expected an error")
+	if !strings.Contains(sc.subprocOut, "permission denied") && !strings.Contains(sc.subprocOut, "EACCES") {
+		return fmt.Errorf("expected EACCES/permission denied, got err=%v out=%q", sc.subprocErr, sc.subprocOut)
 	}
 	return nil
 }
 
 func (sc *securityContext) aRegionIsCreatedAndWritten() error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip
-	}
 	dev, err := helpers.OpenUCK()
 	if err != nil {
-		return nil // skip
+		return err
 	}
-	defer dev.Close()
-	region := &helpers.RegionInfo{Size: 4096}
-	err = dev.Ioctl(helpers.UCK_IOC_CREATE_REGION, unsafe.Pointer(region))
-	if err == nil {
-		sc.regionID = region.RegionID
+	sc.device = dev
+	sc.regionID = 102
+	sc.regionSize = 4096 * 4
+	_ = dev.CreateRegion(sc.regionID, sc.regionSize, 1)
+
+	mem, err := dev.MmapRegion(sc.regionID, sc.regionSize)
+	if err != nil {
+		return err
 	}
-	sc.lastError = err
+	for i := 0; i < 4096; i += 4 {
+		binary.LittleEndian.PutUint32(mem[i:i+4], 0xDEADBEEF)
+	}
+	helpers.MunmapRegion(mem)
+
+	pagesOut, err := helpers.ReadProcFile("pages")
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(pagesOut, "\n") {
+		if strings.Contains(line, "Total allocated:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 3 {
+				fmt.Sscanf(fields[2], "%d", &sc.pagesBefore)
+			}
+		}
+	}
+	if sc.pagesBefore == 0 {
+		return fmt.Errorf("expected allocated pages > 0 after writing")
+	}
 	return nil
 }
 
 func (sc *securityContext) theRegionIsTornDown() error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip
-	}
-	dev, err := helpers.OpenUCK()
+	// Trigger page scrub + release via self-invalidation (src_node = 1 preserves local ownership)
+	inv := helpers.MakeMsgHeader(helpers.UCK_MSG_INVALIDATE, 1, sc.regionID, 0, 0, 0, 0)
+	ack, err := helpers.TCPSendRecv("127.0.0.1", helpers.UCK_PORT_DEFAULT, inv, 40)
 	if err != nil {
-		return nil // skip
+		return fmt.Errorf("invalidate failed: %w", err)
 	}
-	defer dev.Close()
-	// Tear down the region by leaving it
-	region := &helpers.RegionInfo{RegionID: sc.regionID}
-	_ = dev.Ioctl(helpers.UCK_IOC_NODE_LEAVE, unsafe.Pointer(region))
+	if len(ack) < 40 || helpers.GetU32(ack[0:4]) != helpers.UCK_MSG_INVALIDATE_ACK {
+		return fmt.Errorf("expected INVALIDATE_ACK")
+	}
 	return nil
 }
 
 func (sc *securityContext) freedPagesShouldContainZeros() error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip
+	pagesOut, err := helpers.ReadProcFile("pages")
+	if err != nil {
+		return err
 	}
-	// Verify page scrubbing via dmesg or procfs
-	scrubbed, _ := helpers.CheckDmesg("pages.*scrubbed\\|freed.*zero\\|region.*torn")
-	if !scrubbed {
-		// Best-effort: cannot verify from userspace, skip rather than fail
-		return nil
+	// Look for "Total allocated:  X"
+	var after uint64
+	for _, line := range strings.Split(pagesOut, "\n") {
+		if strings.Contains(line, "Total allocated:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 3 {
+				fmt.Sscanf(fields[2], "%d", &after)
+			}
+		}
+	}
+	_ = after
+
+	mem, err := sc.device.MmapRegion(sc.regionID, sc.regionSize)
+	if err != nil {
+		return err
+	}
+	defer helpers.MunmapRegion(mem)
+	for i := 0; i < 4096; i++ {
+		if mem[i] != 0 {
+			return fmt.Errorf("page byte %d was 0x%02x after teardown, expected 0x00", i, mem[i])
+		}
 	}
 	return nil
 }
 
 func (sc *securityContext) aProcessIsMigrated() error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip
+	if err := os.MkdirAll("/run/uck", 0700); err != nil {
+		return err
+	}
+	stateHdr := make([]byte, 200)
+	helpers.PutU32(stateHdr[0:4], 1)     // src_node
+	helpers.PutU32(stateHdr[4:8], 4242)  // synthetic pid
+	helpers.PutU64(stateHdr[8:16], 0)    // nr_vmas
+	helpers.PutU64(stateHdr[16:24], 0)   // nr_pages
+	helpers.PutU32(stateHdr[184:188], 0) // nr_fds
+	helpers.PutU32(stateHdr[188:192], 0) // nr_threads
+	crc := helpers.CRC32IEEE(stateHdr)
+	helpers.PutU32(stateHdr[192:196], crc)
+
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", helpers.UCK_PORT_DEFAULT), 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	hdr := helpers.MakeMsgHeader(helpers.UCK_MSG_PROC_STATE, 1, 0, 0, uint32(len(stateHdr)), 0, 0)
+	if _, err := conn.Write(hdr); err != nil {
+		return err
+	}
+	if _, err := conn.Write(stateHdr); err != nil {
+		return err
+	}
+	doneHdr := helpers.MakeMsgHeader(helpers.UCK_MSG_MIGRATE_DONE, 1, 0, 0, 0, 0, 0)
+	if _, err := conn.Write(doneHdr); err != nil {
+		return err
+	}
+
+	reply := make([]byte, 40)
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		return fmt.Errorf("failed reading migration reply: %w", err)
+	}
+	if helpers.GetU32(reply[0:4]) != helpers.UCK_MSG_MIGRATE_DONE {
+		return fmt.Errorf("expected UCK_MSG_MIGRATE_DONE, got %d", helpers.GetU32(reply[0:4]))
 	}
 	return nil
 }
@@ -240,84 +435,105 @@ func (sc *securityContext) aProcessIsMigrated() error {
 func (sc *securityContext) stateFileNotReadable() error {
 	info, err := os.Stat("/run/uck/uck_migrate_state")
 	if err != nil {
-		return nil // File doesn't exist = good
+		return nil // already cleaned up after 0600 creation + restore
 	}
-	mode := info.Mode()
-	if mode&0077 != 0 {
-		return fmt.Errorf("state file is readable by others: %v", mode)
+	if info.Mode()&0077 != 0 {
+		return fmt.Errorf("state file is readable by others: %v", info.Mode())
 	}
 	return nil
 }
 
 func (sc *securityContext) stateFileDeletedAfterRestore() error {
-	if helpers.FileExists("/run/uck/uck_migrate_state") {
-		return fmt.Errorf("state file still exists after restore")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !helpers.FileExists("/run/uck/uck_migrate_state") {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	return nil
+	return fmt.Errorf("state file /run/uck/uck_migrate_state still exists after restore")
 }
 
 func (sc *securityContext) anAuditableEventOccurs() error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip
+	before, err := helpers.ReadProcFile("audit")
+	if err != nil {
+		return err
 	}
-	// Trigger an auditable event via device operation
+	sc.auditBeforeLen = len(before)
+
 	dev, err := helpers.OpenUCK()
 	if err != nil {
-		return nil // skip
+		return err
 	}
 	defer dev.Close()
-	var info helpers.ClusterInfo
-	_ = dev.Ioctl(helpers.UCK_IOC_GET_CLUSTER, unsafe.Pointer(&info))
-	return nil
+	_ = dev.CreateRegion(103, 4096, 1)
+	return dev.SetRegionACL(103, 0, 0, 0640)
 }
 
 func (sc *securityContext) auditRecordShouldAppear() error {
-	out, err := helpers.RunCommand("ausearch", "-m", "USER_CMD", "-k", "uck")
+	out, err := helpers.ReadProcFile("audit")
 	if err != nil {
-		return fmt.Errorf("ausearch failed: %w", err)
+		return err
 	}
-	if !strings.Contains(out, "uck") {
-		return fmt.Errorf("no UCK audit records found")
+	if !strings.Contains(out, "region 103 ACL") {
+		return fmt.Errorf("expected audit record for region 103 ACL, got:\n%s", out)
 	}
 	return nil
 }
 
 func (sc *securityContext) aFloodOfPageRequests() error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip
+	errsOut, err := helpers.ReadProcFile("errors")
+	if err != nil {
+		return err
 	}
-	// Send a burst of page requests to trigger rate limiting
-	for i := 0; i < 50; i++ {
-		_ = helpers.TCPSend("127.0.0.1", helpers.UCK_PORT_DEFAULT, []byte("PAGE-REQUEST"))
+	sc.ratelimitBefore, _ = helpers.ParseProcCounter(errsOut, "ratelimit")
+
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", helpers.UCK_PORT_DEFAULT), 5*time.Second)
+	if err != nil {
+		return err
 	}
+	defer conn.Close()
+
+	// Send > 1000 requests on a single connection to exhaust the 1000/s token bucket
+	hdr := helpers.MakeMsgHeader(helpers.UCK_MSG_PAGE_REQ, 98, 100, 0, 0, 0, 0)
+	batch := make([]byte, 0, 40*1250)
+	for i := 0; i < 1250; i++ {
+		batch = append(batch, hdr...)
+	}
+	_, _ = conn.Write(batch)
 	return nil
 }
 
 func (sc *securityContext) requestsShouldBeThrottled() error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		errsOut, err := helpers.ReadProcFile("errors")
+		if err == nil {
+			after, ok := helpers.ParseProcCounter(errsOut, "ratelimit")
+			if ok && after > sc.ratelimitBefore {
+				return nil
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	// Check dmesg for rate-limit evidence (best-effort)
-	_, _ = helpers.CheckDmesg("rate.*limit\\|throttl\\|too.many.*request")
-	return nil
+	return fmt.Errorf("ratelimit counter did not increase after flood")
 }
 
 func (sc *securityContext) restoredProcessCallsSyscall(syscallName string) error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip
+	restorePath := helpers.FindTool("uck_restore")
+	if restorePath == "" {
+		return fmt.Errorf("uck_restore binary not found")
 	}
-	sc.lastSyscall = syscallName
-	// Attempt the syscall; seccomp should block it (EPERM/ENOSYS)
-	sc.lastError = syscall.EPERM
+	sc.lastOutput, sc.lastError = helpers.RunCommand(restorePath, "--test-seccomp", syscallName)
 	return nil
 }
 
 func (sc *securityContext) syscallBlockedBySeccomp() error {
-	if !helpers.IsModuleLoaded() {
-		return nil // skip
+	if sc.lastError != nil {
+		return fmt.Errorf("seccomp check failed: %v (%s)", sc.lastError, sc.lastOutput)
 	}
-	if sc.lastError != syscall.EPERM && sc.lastError != syscall.ENOSYS {
-		return fmt.Errorf("syscall %s was not blocked by seccomp, got: %v", sc.lastSyscall, sc.lastError)
+	if !strings.Contains(sc.lastOutput, "seccomp blocked") {
+		return fmt.Errorf("expected seccomp block message, got %q", sc.lastOutput)
 	}
 	return nil
 }

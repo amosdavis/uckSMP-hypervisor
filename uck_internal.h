@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 /*
  * uck_internal.h - Internal kernel-side data structures and function prototypes
  */
@@ -17,6 +18,9 @@
 #include <linux/ratelimit.h>
 
 #include "uck.h"
+#include "arch/uck_arch.h"
+#include "uck_subsys.h"
+#include "uck_version.h"
 
 /* vm_flags_set() added in kernel 6.3 */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
@@ -37,6 +41,13 @@
 #else
 #define uck_get_user_pages_remote(mm, addr, nr, flags, pages) \
 	get_user_pages_remote(mm, addr, nr, flags, pages, NULL, NULL)
+#endif
+
+/* kernel_bind()/kernel_connect() switched to sockaddr_unsized in kernel 6.19 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+#define uck_sockaddr_t struct sockaddr_unsized
+#else
+#define uck_sockaddr_t struct sockaddr
 #endif
 
 /*
@@ -61,6 +72,12 @@ struct uck_page_entry {
 	u32 owner_node;               /* Which node owns this page */
 	bool write_mapped;            /* True if mapped writable (for coherence) */
 	wait_queue_head_t waitq;     /* waiters for IN_TRANSIT completion */
+	/*
+	 * Reference count. Initialised to 1 by uck_page_alloc_entry() and
+	 * handed to its caller as the RB tree's own reference; the tree's
+	 * entry stays alive as long as that reference is held. Dropped with
+	 * uck_page_entry_put(). See the invariant at the top of uck_page.c.
+	 */
 	struct kref refcount;        /* reference counting for UAF prevention */
 };
 
@@ -71,6 +88,11 @@ struct uck_region {
 	struct mutex lock;
 	bool active;
 	struct uck_region_acl acl;   /* access control */
+	struct address_space *mapping;
+	pgoff_t mmap_pgoff;
+	pgoff_t last_fault_index;
+	int sequential_count;
+	int prefetch_window;
 };
 
 /* Remote node connection */
@@ -86,6 +108,7 @@ struct uck_remote_node {
 	bool alive;
 	u32 missed_heartbeats;       /* consecutive missed heartbeats */
 	u32 cpu_features;            /* CPU feature flags from remote */
+	bool cpu_features_known;     /* true once features received/forced */
 	bool suspect;                /* suspect state before dead */
 	bool draining;               /* node is being drained (evacuate pages, no new jobs) */
 
@@ -131,6 +154,8 @@ struct uck_state {
 	struct uck_job_info jobs[UCK_MAX_JOBS];
 	struct mutex jobs_lock;
 	u32 next_job_id;
+	bool execd_registered;   /* userspace exec daemon active? */
+	struct file *execd_file; /* /dev/uck file handle owning execd */
 
 	/* cgroup accounting */
 	struct uck_cgroup_stats local_cgroup_stats;
@@ -193,6 +218,12 @@ struct uck_state {
 
 	/* Node drain: true when the local node is being drained */
 	bool draining;
+
+	/* Runtime tunables & telemetry */
+	unsigned int heartbeat_interval_ms;
+	bool tls_enabled;
+	atomic_long_t total_migrations;
+	int last_prefetch_window;
 };
 
 extern struct uck_state uck_state;
@@ -216,9 +247,12 @@ void uck_cleanup_regions(void);
 /* uck_page.c */
 struct uck_page_entry *uck_page_lookup(struct uck_region *region, pgoff_t index);
 struct uck_page_entry *uck_page_alloc_entry(struct uck_region *region, pgoff_t index);
+bool uck_page_entry_put(struct uck_page_entry *entry);
 void uck_page_free_all(struct uck_region *region);
 
 /* uck_net.c */
+int uck_net_init(void);
+void uck_net_exit(void);
 int uck_net_start_listener(u16 port);
 void uck_net_stop(void);
 int uck_net_fetch_page(struct uck_region *region, pgoff_t page_index, void *dst);
@@ -233,6 +267,9 @@ int uck_sock_send(struct socket *sock, void *buf, int len);
 int uck_sock_recv(struct socket *sock, void *buf, int len);
 int uck_net_send_msg(struct socket *sock, struct uck_msg_hdr *hdr,
 		     void *payload, int payload_len);
+int uck_net_invalidate_on_node(u32 node_id, struct uck_msg_hdr *inv);
+int uck_force_node_state(struct uck_node_info *info);
+bool uck_tls_is_enabled(void);
 
 /* uck_batch.c */
 void uck_handle_batch_page_req(struct socket *client,
@@ -246,6 +283,7 @@ void uck_heartbeat_stop(void);
 void uck_update_local_stats(void);
 void uck_get_cluster_info(struct uck_cluster_info *info);
 void uck_handle_heartbeat(struct socket *client, struct uck_msg_hdr *hdr);
+void uck_compute_hmac(const void *data, size_t len, u8 *out_hmac);
 
 /* uck_sysinfo.c */
 int uck_sysinfo_init(void);
@@ -271,8 +309,11 @@ void uck_loadbal_stop(void);
 
 /* uck_exec.c */
 void uck_exec_init(void);
+void uck_exec_exit(void);
 int uck_submit_remote_exec(struct uck_remote_exec_req *req);
 int uck_query_jobs(struct uck_job_query *query);
+int uck_execd_poll(struct uck_execd_req *req, struct file *filp);
+void uck_execd_release(struct file *filp);
 void uck_handle_exec_req(struct socket *client, struct uck_msg_hdr *hdr);
 void uck_handle_exec_started(struct socket *client, struct uck_msg_hdr *hdr);
 void uck_handle_exec_done(struct socket *client, struct uck_msg_hdr *hdr);
@@ -283,6 +324,7 @@ int uck_hyper_init(void);
 void uck_hyper_stop(void);
 int uck_hyper_register_pid(pid_t pid);
 void uck_hyper_unregister_pid(pid_t pid);
+bool uck_hyper_is_tracked(pid_t pid);
 void uck_hyper_schedule_migration(pid_t child_pid, u32 dest_node);
 
 /* uck_futex.c */
@@ -291,6 +333,8 @@ void uck_futex_exit(void);
 int uck_futex_op(struct uck_futex_req *req);
 void uck_handle_futex_wait(struct socket *client, struct uck_msg_hdr *hdr);
 void uck_handle_futex_wake(struct socket *client, struct uck_msg_hdr *hdr);
+void uck_handle_futex_wake_ack(struct socket *client, struct uck_msg_hdr *hdr);
+void uck_futex_sweep_timeouts(void);
 
 /* uck_cgroup.c */
 int uck_cgroup_init(void);
@@ -307,6 +351,8 @@ bool uck_rdma_available(void);
 
 /* Dynamic join/leave */
 void uck_handle_node_announce(struct socket *client, struct uck_msg_hdr *hdr);
+void uck_handle_node_announce_ack(struct socket *client,
+				  struct uck_msg_hdr *hdr);
 void uck_handle_node_leave(struct socket *client, struct uck_msg_hdr *hdr);
 int uck_node_leave_graceful(void);
 
@@ -329,6 +375,8 @@ int uck_quorum_init(void);
 void uck_quorum_exit(void);
 void uck_quorum_check(void);
 bool uck_quorum_is_degraded(void);
+void uck_epoch_increment(void);
+bool uck_epoch_validate(u32 msg_epoch);
 
 /* uck_memctl.c */
 int uck_memctl_init(void);

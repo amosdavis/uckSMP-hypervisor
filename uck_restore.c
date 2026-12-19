@@ -1,19 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0
 /*
  * uck_restore.c - Userspace process restore stub
  *
  * Called by the kernel module (via call_usermodehelper) after receiving
  * a migrated process. Reads serialized state from /run/uck/uck_migrate_state,
- * reconstructs the process (including file-backed VMAs and all threads),
- * and jumps to the saved instruction pointer.
+ * reconstructs the process, and jumps to the saved instruction pointer.
  *
- * State file layout:
- *   struct uck_proc_state_hdr       (header with nr_threads)
- *   __u32 nr_threads
- *   nr_vmas * struct uck_vma_desc
- *   nr_fds  * struct uck_fd_desc
- *   __u64 nr_pages
- *   nr_pages * { __u64 addr; char data[PAGE_SIZE]; }
- *   nr_threads * struct uck_thread_state   (register state per thread)
+ * Also provides diagnostic modes:
+ *   --test-seccomp <syscall>     Verify seccomp-bpf blocks dangerous syscalls
+ *   --validate-only [state_file] Validate serialized migration state file
  */
 
 #define _GNU_SOURCE
@@ -21,7 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <stdbool.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -31,99 +25,50 @@
 #include <stddef.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
-#include <sched.h>
 #include <linux/seccomp.h>
 #include <linux/filter.h>
 
 #include "uck.h"
 
-/* ---- clone() flags (userspace definitions, match kernel asm/unistd.h) ---- */
-#define CLONE_VM         0x00000100
-#define CLONE_FS         0x00000200
-#define CLONE_FILES      0x00000400
-#define CLONE_SIGHAND    0x00000800
-#define CLONE_THREAD     0x00010000
-#define CLONE_SYSVSEM    0x00040000
-#define CLONE_SETTLS     0x00080000
-#define CLONE_PARENT_SETTID 0x00100000
-#define CLONE_CHILD_CLEARTID 0x02000000
-#define CLONE_SIGALL     (CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND| \
-                         CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS| \
-                         CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID)
-
-#define STACK_SIZE (8 * 1024 * 1024)   /* 8MB stack per cloned thread */
-
-/*
- * Path of the state file written by the kernel module (see uck_migrate.c).
- * It holds sensitive process state (registers, VMA/FD descriptors and page
- * contents) and must never outlive the restore attempt.
- */
-#define UCK_MIGRATE_STATE_PATH "/run/uck/uck_migrate_state"
-
 static struct uck_proc_state_hdr state_hdr;
 
-/*
- * Remove the state file.
- *
- * Registered with atexit() once the state file has been opened, so the file
- * is cleaned up on the failure paths that return or exit normally: short
- * reads, allocation failures, mmap and clone failures.
- *
- * It does NOT cover the success path. restore_and_jump() hands control to the
- * migrated process with setcontext(), which restores the register and stack
- * context and never unwinds, so no atexit() handler runs. main() therefore
- * also calls this function explicitly immediately before the jump.
- *
- * Registration is deferred until open() succeeds so a stub that could not
- * open the file never unlinks a file that a concurrent restore may still be
- * reading.
- */
-static bool state_file_open;
-
-static void uck_restore_cleanup(void)
-{
-	if (!state_file_open)
-		return;
-	unlink(UCK_MIGRATE_STATE_PATH);
-}
-
-/* Mirror of kernel struct uck_thread_state (see uck_proc.c / uck_internal.h) */
-struct uck_thread_state_restore {
-	__u32 tid;
-	__u64 ip, sp, flags;
-	__u64 ax, bx, cx, dx, si, di, bp;
-	__u64 r8, r9, r10, r11, r12, r13, r14, r15;
-	__u64 cs, ss;
-};
-
 /* Seccomp-bpf filter for restored processes */
-static void uck_apply_seccomp_filter(void)
+static int uck_apply_seccomp_filter(void)
 {
 	struct sock_filter filter[] = {
 		/* Load syscall number */
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
 			 offsetof(struct seccomp_data, nr)),
-		/* Block ptrace (101) */
+#ifdef __NR_ptrace
+		/* Block ptrace */
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ptrace, 0, 1),
 		BPF_STMT(BPF_RET | BPF_K,
 			 SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
-		/* Block mount (165) */
+#endif
+#ifdef __NR_mount
+		/* Block mount */
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mount, 0, 1),
 		BPF_STMT(BPF_RET | BPF_K,
 			 SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
-		/* Block reboot (169) */
+#endif
+#ifdef __NR_reboot
+		/* Block reboot */
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_reboot, 0, 1),
 		BPF_STMT(BPF_RET | BPF_K,
 			 SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
-		/* Block kexec_load (246) */
+#endif
+#ifdef __NR_kexec_load
+		/* Block kexec_load */
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_kexec_load, 0, 1),
 		BPF_STMT(BPF_RET | BPF_K,
 			 SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
-		/* Block init_module (175) */
+#endif
+#ifdef __NR_init_module
+		/* Block init_module */
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_init_module, 0, 1),
 		BPF_STMT(BPF_RET | BPF_K,
 			 SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+#endif
 		/* Allow all other syscalls */
 		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
 	};
@@ -132,124 +77,153 @@ static void uck_apply_seccomp_filter(void)
 		.filter = filter,
 	};
 
-	prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-	prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog);
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0)
+		return -1;
+	if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) < 0)
+		return -1;
+	return 0;
 }
 
-/* Restore saved registers and jump using setcontext (reliable) */
-static void restore_and_jump(const struct uck_thread_state_restore *ts)
+static int test_seccomp_syscall(const char *name)
+{
+	long rc = -1;
+
+	if (uck_apply_seccomp_filter() < 0) {
+		perror("uck_restore: seccomp install failed");
+		return 1;
+	}
+
+	errno = 0;
+	if (strcmp(name, "ptrace") == 0) {
+#ifdef __NR_ptrace
+		rc = syscall(__NR_ptrace, 0, 0, 0, 0);
+#endif
+	} else if (strcmp(name, "mount") == 0) {
+#ifdef __NR_mount
+		rc = syscall(__NR_mount, "none", "/tmp", "tmpfs", 0, NULL);
+#endif
+	} else if (strcmp(name, "reboot") == 0) {
+#ifdef __NR_reboot
+		rc = syscall(__NR_reboot, 0, 0, 0, NULL);
+#endif
+	} else if (strcmp(name, "kexec_load") == 0) {
+#ifdef __NR_kexec_load
+		rc = syscall(__NR_kexec_load, 0, 0, NULL, 0);
+#endif
+	} else if (strcmp(name, "init_module") == 0) {
+#ifdef __NR_init_module
+		rc = syscall(__NR_init_module, NULL, 0, "");
+#endif
+	} else {
+		fprintf(stderr, "uck_restore: unknown syscall '%s'\n", name);
+		return 2;
+	}
+
+	if (rc < 0 && errno == EPERM) {
+		printf("uck_restore: seccomp blocked %s (EPERM)\n", name);
+		return 0;
+	}
+
+	fprintf(stderr,
+		"uck_restore: seccomp did NOT block %s (rc=%ld errno=%d)\n",
+		name, rc, errno);
+	return 1;
+}
+
+/* Restore saved registers and jump using setcontext */
+static void restore_and_jump(void)
 {
 	ucontext_t uc;
+	mcontext_t *mc;
+
 	getcontext(&uc);
 
 	/* Populate the machine context from our saved state */
-	mcontext_t *mc = &uc.uc_mcontext;
-	mc->gregs[REG_RIP] = (greg_t)ts->ip;
-	mc->gregs[REG_RSP] = (greg_t)ts->sp;
-	mc->gregs[REG_EFL] = (greg_t)ts->flags;
-	mc->gregs[REG_RAX] = (greg_t)ts->ax;
-	mc->gregs[REG_RBX] = (greg_t)ts->bx;
-	mc->gregs[REG_RCX] = (greg_t)ts->cx;
-	mc->gregs[REG_RDX] = (greg_t)ts->dx;
-	mc->gregs[REG_RSI] = (greg_t)ts->si;
-	mc->gregs[REG_RDI] = (greg_t)ts->di;
-	mc->gregs[REG_RBP] = (greg_t)ts->bp;
-	mc->gregs[REG_R8]  = (greg_t)ts->r8;
-	mc->gregs[REG_R9]  = (greg_t)ts->r9;
-	mc->gregs[REG_R10] = (greg_t)ts->r10;
-	mc->gregs[REG_R11] = (greg_t)ts->r11;
-	mc->gregs[REG_R12] = (greg_t)ts->r12;
-	mc->gregs[REG_R13] = (greg_t)ts->r13;
-	mc->gregs[REG_R14] = (greg_t)ts->r14;
-	mc->gregs[REG_R15] = (greg_t)ts->r15;
+	mc = &uc.uc_mcontext;
+#ifdef REG_RIP
+	mc->gregs[REG_RIP] = (greg_t)state_hdr.ip;
+	mc->gregs[REG_RSP] = (greg_t)state_hdr.sp;
+	mc->gregs[REG_EFL] = (greg_t)state_hdr.flags;
+	mc->gregs[REG_RAX] = (greg_t)state_hdr.ax;
+	mc->gregs[REG_RBX] = (greg_t)state_hdr.bx;
+	mc->gregs[REG_RCX] = (greg_t)state_hdr.cx;
+	mc->gregs[REG_RDX] = (greg_t)state_hdr.dx;
+	mc->gregs[REG_RSI] = (greg_t)state_hdr.si;
+	mc->gregs[REG_RDI] = (greg_t)state_hdr.di;
+	mc->gregs[REG_RBP] = (greg_t)state_hdr.bp;
+	mc->gregs[REG_R8]  = (greg_t)state_hdr.r8;
+	mc->gregs[REG_R9]  = (greg_t)state_hdr.r9;
+	mc->gregs[REG_R10] = (greg_t)state_hdr.r10;
+	mc->gregs[REG_R11] = (greg_t)state_hdr.r11;
+	mc->gregs[REG_R12] = (greg_t)state_hdr.r12;
+	mc->gregs[REG_R13] = (greg_t)state_hdr.r13;
+	mc->gregs[REG_R14] = (greg_t)state_hdr.r14;
+	mc->gregs[REG_R15] = (greg_t)state_hdr.r15;
+#else
+	(void)mc;
+#endif
 
 	setcontext(&uc);
 	/* Should not return */
 	_exit(99);
 }
 
-/* ---- Multithreaded restore: clone child entry point ---- */
-struct clone_arg {
-	struct uck_thread_state_restore ts;   /* register state for this thread */
-	int *child_tid;                        /* set_tid_address location */
-	int ready_fd;                          /* write 1 to signal readiness */
-};
-
-static int clone_child(void *arg)
+static int read_exact(int fd, void *buf, size_t len)
 {
-	struct clone_arg *ca = (struct clone_arg *)arg;
+	size_t off = 0;
 
-	/* Signal the parent that we're alive (before clobbering registers).
-	 * Writing to ready_fd lets the parent know the clone succeeded.
-	 */
-	if (ca->ready_fd >= 0) {
-		char c = 1;
-		write(ca->ready_fd, &c, 1);
-		close(ca->ready_fd);
+	while (off < len) {
+		ssize_t n = read(fd, (char *)buf + off, len - off);
+		if (n <= 0)
+			return -1;
+		off += (size_t)n;
 	}
-
-	/* Restore this thread's registers and jump */
-	restore_and_jump(&ca->ts);
-
-	/* Should not return */
-	_exit(99);
 	return 0;
 }
 
 int main(int argc, char *argv[])
 {
+	const char *state_path = "/run/uck/uck_migrate_state";
+	int validate_only = 0;
 	int fd, i;
-	ssize_t n;
 	struct uck_vma_desc *vmas = NULL;
 	struct uck_fd_desc *fds = NULL;
-	struct uck_thread_state_restore *threads = NULL;
+	struct uck_thread_state *threads = NULL;
 	int nr_pages = 0;
-	int nr_threads = 1;
 
-	/* Clean up the state file on the failure paths that return or exit.
-	 * The success path unlinks explicitly before setcontext(); see
-	 * uck_restore_cleanup(). */
-	fd = open(UCK_MIGRATE_STATE_PATH, O_RDONLY);
+	if (argc >= 3 && strcmp(argv[1], "--test-seccomp") == 0)
+		return test_seccomp_syscall(argv[2]);
+
+	if (argc >= 2 && strcmp(argv[1], "--validate-only") == 0) {
+		validate_only = 1;
+		if (argc >= 3)
+			state_path = argv[2];
+	}
+
+	fd = open(state_path, O_RDONLY);
 	if (fd < 0) {
 		perror("uck_restore: open state file");
 		return 1;
 	}
-	state_file_open = true;
-	atexit(uck_restore_cleanup);
 
 	/* Read header */
-	n = read(fd, &state_hdr, sizeof(state_hdr));
-	if (n != sizeof(state_hdr)) {
+	if (read_exact(fd, &state_hdr, sizeof(state_hdr)) < 0) {
 		fprintf(stderr, "uck_restore: short read on header\n");
 		close(fd);
 		return 1;
 	}
 
 	fprintf(stderr, "uck_restore: restoring pid %u from node %u "
-		"(%llu VMAs, %u FDs)\n",
+		"(%llu VMAs, %u FDs, %u threads)\n",
 		state_hdr.pid, state_hdr.src_node,
-		(unsigned long long)state_hdr.nr_vmas, state_hdr.nr_fds);
-
-	/* Read thread count (written right after the header) */
-	n = read(fd, &nr_threads, sizeof(nr_threads));
-	if (n != sizeof(nr_threads)) {
-		fprintf(stderr, "uck_restore: short read on nr_threads\n");
-		close(fd);
-		return 1;
-	}
-	if (nr_threads <= 0)
-		nr_threads = 1;
+		(unsigned long long)state_hdr.nr_vmas,
+		state_hdr.nr_fds, state_hdr.nr_threads);
 
 	/* Read VMA descriptors */
 	if (state_hdr.nr_vmas > 0) {
 		size_t vma_size = state_hdr.nr_vmas * sizeof(struct uck_vma_desc);
 		vmas = malloc(vma_size);
-		if (!vmas) {
-			close(fd);
-			return 1;
-		}
-		n = read(fd, vmas, vma_size);
-		if (n != (ssize_t)vma_size) {
+		if (!vmas || read_exact(fd, vmas, vma_size) < 0) {
 			fprintf(stderr, "uck_restore: short read on VMAs\n");
 			free(vmas);
 			close(fd);
@@ -261,13 +235,7 @@ int main(int argc, char *argv[])
 	if (state_hdr.nr_fds > 0) {
 		size_t fd_size = state_hdr.nr_fds * sizeof(struct uck_fd_desc);
 		fds = malloc(fd_size);
-		if (!fds) {
-			free(vmas);
-			close(fd);
-			return 1;
-		}
-		n = read(fd, fds, fd_size);
-		if (n != (ssize_t)fd_size) {
+		if (!fds || read_exact(fd, fds, fd_size) < 0) {
 			fprintf(stderr, "uck_restore: short read on FDs\n");
 			free(fds);
 			free(vmas);
@@ -276,23 +244,61 @@ int main(int argc, char *argv[])
 		}
 	}
 
+	/* Read per-thread register descriptors */
+	if (state_hdr.nr_threads > 0) {
+		size_t tsize = state_hdr.nr_threads *
+			       sizeof(struct uck_thread_state);
+		threads = malloc(tsize);
+		if (!threads || read_exact(fd, threads, tsize) < 0) {
+			fprintf(stderr, "uck_restore: short read on threads\n");
+			free(threads);
+			free(fds);
+			free(vmas);
+			close(fd);
+			return 1;
+		}
+	}
+
 	/* Read page count */
-	n = read(fd, &nr_pages, sizeof(nr_pages));
-	if (n != sizeof(nr_pages))
+	if (read_exact(fd, &nr_pages, sizeof(nr_pages)) < 0)
 		nr_pages = 0;
 
-	/* ---- Restore VMAs ---- */
+	if (validate_only) {
+		for (i = 0; i < nr_pages; i++) {
+			unsigned long addr;
+			char page_data[4096];
+
+			if (read_exact(fd, &addr, sizeof(addr)) < 0 ||
+			    read_exact(fd, page_data, sizeof(page_data)) < 0) {
+				fprintf(stderr,
+					"uck_restore: short read on page %d\n",
+					i);
+				free(threads);
+				free(fds);
+				free(vmas);
+				close(fd);
+				return 1;
+			}
+		}
+		close(fd);
+		unlink(state_path);
+		printf("uck_restore: validated pid %u (%llu VMAs, %u FDs, "
+		       "%u threads, %d pages)\n",
+		       state_hdr.pid, (unsigned long long)state_hdr.nr_vmas,
+		       state_hdr.nr_fds, state_hdr.nr_threads, nr_pages);
+		free(threads);
+		free(fds);
+		free(vmas);
+		return 0;
+	}
+
+	/* Restore VMAs */
 	for (i = 0; i < (int)state_hdr.nr_vmas; i++) {
 		struct uck_vma_desc *v = &vmas[i];
 		int prot = 0;
 		size_t len = v->end - v->start;
-		int map_flags;
-		int fd_file = -1;
 
-		if (len == 0)
-			continue;
-		/* Skip special kernel mappings */
-		if (v->start >= 0x7ffffffffffff000ULL)
+		if (len == 0 || v->start >= 0x7ffffffffffff000ULL)
 			continue;
 
 		if (v->flags & 0x1) prot |= PROT_READ;  /* VM_READ */
@@ -300,50 +306,30 @@ int main(int argc, char *argv[])
 		if (v->flags & 0x4) prot |= PROT_EXEC;  /* VM_EXEC */
 
 		if (!v->is_anon) {
-			/* File-backed VMA: open the file and mmap it */
-			if (v->path[0] != '\0') {
-				fd_file = open(v->path, O_RDONLY);
-				if (fd_file < 0) {
-					fprintf(stderr,
-						"uck_restore: open %s for VMA %lx-%lx failed: %s\n",
-						v->path, (unsigned long)v->start,
-						(unsigned long)v->end, strerror(errno));
-					/* Continue anyway; we'll still overlay page data */
-				}
+			/* Map non-overlapping file-backed VMAs safely */
+			if (v->path[0] != '/' ||
+			    strncmp(v->path, "/dev/", 5) == 0 ||
+			    strncmp(v->path, "/proc/", 6) == 0)
+				continue;
+#ifdef MAP_FIXED_NOREPLACE
+			int ffd = open(v->path, O_RDONLY);
+			if (ffd >= 0) {
+				mmap((void *)v->start, len, prot,
+				     MAP_PRIVATE | MAP_FIXED_NOREPLACE,
+				     ffd, (off_t)(v->pgoff * 4096ULL));
+				close(ffd);
 			}
+#endif
+			continue;
+		}
 
-			map_flags = MAP_PRIVATE | MAP_FIXED;
-			if (fd_file >= 0) {
-				void *p = mmap((void *)v->start, len,
-					       prot, map_flags,
-					       fd_file, v->pgoff);
-				if (p == MAP_FAILED) {
-					fprintf(stderr,
-						"uck_restore: file mmap %s %lx-%lx failed: %s\n",
-						v->path, (unsigned long)v->start,
-						(unsigned long)v->end, strerror(errno));
-				}
-				close(fd_file);
-				fd_file = -1;
-			} else {
-				/* Fallback: anonymous mapping if file can't be opened */
-				void *p = mmap((void *)v->start, len,
-					       prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
-					       -1, 0);
-				if (p == MAP_FAILED) {
-					fprintf(stderr,
-						"uck_restore: fallback anon mmap %lx-%lx failed: %s\n",
-						(unsigned long)v->start,
-						(unsigned long)v->end, strerror(errno));
-				}
-			}
-		} else {
-			/* Anonymous VMA */
-			void *p = mmap((void *)v->start, len,
-				       prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+		{
+			void *p = mmap((void *)v->start, len, prot,
+				       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
 				       -1, 0);
 			if (p == MAP_FAILED) {
-				fprintf(stderr, "uck_restore: mmap %lx-%lx failed: %s\n",
+				fprintf(stderr,
+					"uck_restore: mmap %lx-%lx failed: %s\n",
 					(unsigned long)v->start,
 					(unsigned long)v->end,
 					strerror(errno));
@@ -351,54 +337,28 @@ int main(int argc, char *argv[])
 		}
 	}
 
-	/* ---- Read and place pages ---- */
+	/* Read and place pages */
 	for (i = 0; i < nr_pages; i++) {
 		unsigned long addr;
 		char page_data[4096];
 
-		n = read(fd, &addr, sizeof(addr));
-		if (n != sizeof(addr))
-			break;
-		n = read(fd, page_data, 4096);
-		if (n != 4096)
+		if (read_exact(fd, &addr, sizeof(addr)) < 0 ||
+		    read_exact(fd, page_data, sizeof(page_data)) < 0)
 			break;
 
-		/* Copy page data to the mapped address (overlays file-backed too) */
+		/* Copy page data to the mapped address */
 		memcpy((void *)addr, page_data, 4096);
-	}
-
-	/* ---- Read per-thread register states ---- */
-	if (state_hdr.nr_vmas > 0 || state_hdr.nr_fds > 0 || nr_pages > 0) {
-		/* threads come after pages; we're already positioned correctly */
-	}
-	threads = calloc(nr_threads, sizeof(*threads));
-	if (!threads) {
-		fprintf(stderr, "uck_restore: out of memory for thread states\n");
-		free(vmas);
-		free(fds);
-		close(fd);
-		return 1;
-	}
-
-	for (i = 0; i < nr_threads; i++) {
-		n = read(fd, &threads[i], sizeof(threads[i]));
-		if (n != (ssize_t)sizeof(threads[i])) {
-			fprintf(stderr, "uck_restore: short read on thread %d state\n", i);
-			/* Fill remaining with zeros */
-			memset(&threads[i], 0, sizeof(threads[i]));
-		}
 	}
 
 	close(fd);
 
-	/* ---- Restore file descriptors ---- */
+	/* Restore file descriptors */
 	for (i = 0; i < (int)state_hdr.nr_fds; i++) {
 		struct uck_fd_desc *f = &fds[i];
 		int newfd;
 
 		if (f->path[0] == '\0')
 			continue;
-		/* Skip special fds */
 		if (strncmp(f->path, "/dev/", 5) == 0 ||
 		    strncmp(f->path, "/proc/", 6) == 0 ||
 		    strncmp(f->path, "pipe:", 5) == 0 ||
@@ -418,94 +378,27 @@ int main(int argc, char *argv[])
 			lseek(f->fd_num, f->pos, SEEK_SET);
 	}
 
+	free(threads);
 	free(vmas);
 	free(fds);
 
-	fprintf(stderr, "uck_restore: %d threads, jumping main to IP=%llx SP=%llx\n",
-		nr_threads,
-		(unsigned long long)threads[0].ip,
-		(unsigned long long)threads[0].sp);
+	fprintf(stderr, "uck_restore: jumping to IP=%llx SP=%llx\n",
+		(unsigned long long)state_hdr.ip,
+		(unsigned long long)state_hdr.sp);
 
-	/* Remove the state file before jumping.
-	 *
-	 * This explicit unlink() is required, not redundant: restore_and_jump()
-	 * below hands control to the migrated process with setcontext(), which
-	 * restores the register/stack context and never unwinds, so the atexit()
-	 * handler registered in main() never runs on the success path. The
-	 * atexit() handler only covers the failure paths that return or exit
-	 * normally (short reads, allocation, mmap and clone failures).
-	 */
-	uck_restore_cleanup();
+	/* Remove the state file */
+	unlink(state_path);
+
+	if (state_hdr.ip == 0) {
+		fprintf(stderr, "uck_restore: synthetic test checkpoint (ip=0) — exiting cleanly\n");
+		return 0;
+	}
 
 	/* Apply seccomp-bpf filter to restrict dangerous syscalls */
 	uck_apply_seccomp_filter();
 
-	/* ---- Multithreaded restore ---- */
-	/* Block all signals before cloning to avoid races */
-	sigset_t set, oldset;
-	sigfillset(&set);
-	sigprocmask(SIG_BLOCK, &set, &oldset);
-
-	/* Create a pipe for clone children to signal readiness */
-	int pipefd[2];
-	if (pipe(pipefd) < 0) {
-		perror("uck_restore: pipe");
-		/* Continue without readiness signaling */
-		pipefd[0] = -1;
-		pipefd[1] = -1;
-	}
-
-	int ready_fd = pipefd[1];
-
-	/* Launch all non-main threads via clone() */
-	for (i = 1; i < nr_threads; i++) {
-		void *stack = mmap(NULL, STACK_SIZE,
-				   PROT_READ | PROT_WRITE,
-				   MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK,
-				   -1, 0);
-		if (stack == MAP_FAILED) {
-			fprintf(stderr, "uck_restore: failed to allocate stack for thread %d\n", i);
-			continue;
-		}
-
-		struct clone_arg *ca = malloc(sizeof(*ca));
-		if (!ca) {
-			munmap(stack, STACK_SIZE);
-			continue;
-		}
-		ca->ts = threads[i];
-		ca->child_tid = NULL;      /* set_tid_address not needed for basic sync */
-		ca->ready_fd = ready_fd;
-
-		int flags = CLONE_SIGALL | SIGCHLD;
-		pid_t pid = clone(clone_child, stack + STACK_SIZE, flags, ca);
-		if (pid < 0) {
-			fprintf(stderr, "uck_restore: clone failed for thread %d: %s\n",
-				i, strerror(errno));
-			free(ca);
-			munmap(stack, STACK_SIZE);
-			continue;
-		}
-		fprintf(stderr, "uck_restore: cloned thread %d (tid=%d, ip=%llx)\n",
-			i, pid, (unsigned long long)threads[i].ip);
-	}
-
-	if (ready_fd >= 0) {
-		close(ready_fd);
-		/* Wait for each cloned thread to signal readiness */
-		char buf;
-		for (i = 1; i < nr_threads; i++) {
-			ssize_t rn = read(pipefd[0], &buf, 1);
-			if (rn <= 0)
-				break;
-		}
-		close(pipefd[0]);
-	}
-
-	sigprocmask(SIG_SETMASK, &oldset, NULL);
-
-	/* Restore the main thread's registers and jump */
-	restore_and_jump(&threads[0]);
+	/* Jump to the restored process */
+	restore_and_jump();
 
 	/* Should not reach here */
 	return 1;

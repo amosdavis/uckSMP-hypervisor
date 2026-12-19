@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 /*
  * arch/uck_arch.h - Hardware Abstraction Layer for UCK
  *
@@ -10,6 +11,9 @@
 #define _UCK_ARCH_H_
 
 #include <linux/types.h>
+
+struct task_struct;
+struct page;
 
 /* Maximum register state size in bytes */
 #define UCK_MAX_REG_STATE 512

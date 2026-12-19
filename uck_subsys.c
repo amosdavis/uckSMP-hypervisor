@@ -87,3 +87,23 @@ void uck_subsys_exit(void)
 	}
 	mutex_unlock(&uck_subsys_lock);
 }
+
+void uck_subsys_list_names(char *buf, size_t size)
+{
+	struct uck_subsystem *subsys;
+	size_t off = 0;
+
+	if (!buf || size == 0)
+		return;
+	buf[0] = '\0';
+
+	mutex_lock(&uck_subsys_lock);
+	list_for_each_entry(subsys, &uck_subsys_list, list) {
+		int n = scnprintf(buf + off, size - off, "%s%s",
+				  off ? " " : "", subsys->name);
+		off += n;
+		if (off >= size - 1)
+			break;
+	}
+	mutex_unlock(&uck_subsys_lock);
+}
