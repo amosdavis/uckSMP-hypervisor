@@ -42,7 +42,7 @@
  * crypto provider (see uck_crypto_ops in uck.h).
  */
 bool encrypt_traffic;
-module_param_bool(encrypt_traffic, 0444);
+module_param_bool(encrypt_traffic, encrypt_traffic, 0444);
 MODULE_PARM_DESC(encrypt_traffic,
 		 "Enable optional transport encryption (default off)");
 
@@ -1221,7 +1221,7 @@ int uck_add_remote_node(struct uck_node_info *info)
 	uck_state.nodes[uck_state.num_nodes].missed_heartbeats = 0;
 	uck_state.nodes[uck_state.num_nodes].cpu_features = 0;
 	uck_state.nodes[uck_state.num_nodes].cpu_features_known = false;
-	uck_state.nodes[uck_state.num_nodes].last_heartbeat = 0;
+	uck_state.nodes[uck_state.num_nodes].last_heartbeat_received = 0;
 	memset(&uck_state.nodes[uck_state.num_nodes].stats, 0,
 	       sizeof(struct uck_node_stats));
 	memset(&uck_state.nodes[uck_state.num_nodes].cgroup_stats, 0,
