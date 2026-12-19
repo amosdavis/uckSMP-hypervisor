@@ -294,15 +294,6 @@ int uck_migrate_process(u32 pid, u32 dest_node);
 void uck_handle_migrate_request(struct socket *client, struct uck_msg_hdr *hdr);
 void uck_handle_proc_state(struct socket *client, struct uck_msg_hdr *hdr);
 
-/* Per-thread register state for multi-threaded migration */
-struct uck_thread_state {
-	__u32 tid;
-	__u64 ip, sp, flags;
-	__u64 ax, bx, cx, dx, si, di, bp;
-	__u64 r8, r9, r10, r11, r12, r13, r14, r15;
-	__u64 cs, ss;
-};
-
 /* uck_load.c */
 int uck_loadbal_init(void);
 void uck_loadbal_stop(void);
