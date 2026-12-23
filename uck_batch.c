@@ -11,7 +11,6 @@
 #include <linux/mm.h>
 #include <linux/highmem.h>
 #include <linux/topology.h>
-#include <linux/limits.h>
 
 #include "uck_internal.h"
 
@@ -333,12 +332,13 @@ int uck_build_prefetch_list(struct uck_region *region, pgoff_t fault_index,
 	out_indices[count++] = fault_index;
 
 	/* Per-region adaptive prefetch pattern detection. Check the
-	 * PGOFF_MAX wrap bound before any addition on last_fault_index. */
-	if ((region->last_fault_index <= PGOFF_MAX - (UCK_BATCH_MAX_PAGES + 1) &&
+	 * ULONG_MAX wrap bound before any addition on last_fault_index.
+	 * (pgoff_t is unsigned long on all supported arches.) */
+	if ((region->last_fault_index <= ULONG_MAX - (UCK_BATCH_MAX_PAGES + 1) &&
 	     fault_index > region->last_fault_index &&
 	     fault_index <= region->last_fault_index + UCK_BATCH_MAX_PAGES + 1 &&
 	     uck_page_lookup(region, fault_index - 1) != NULL) ||
-	    (region->last_fault_index < PGOFF_MAX &&
+	    (region->last_fault_index < ULONG_MAX &&
 	     fault_index == region->last_fault_index + 1)) {
 		region->sequential_count++;
 		if (region->sequential_count > 4 &&
