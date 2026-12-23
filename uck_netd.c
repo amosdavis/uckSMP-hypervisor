@@ -457,12 +457,22 @@ int main(int argc, char *argv[])
 				  long_opts, NULL)) != -1) {
 		switch (opt) {
 		case 'l':
+			/* htons() truncates to __u16: reject values that
+			 * would silently wrap (e.g. 70000 -> 4464). */
 			listen_port = atoi(optarg);
+			if (listen_port < 1 || listen_port > 65535) {
+				fprintf(stderr, "uck_netd: invalid listen port\n");
+				return 1;
+			}
 			break;
 		case 'b': {
 			char host[64];
 			int port;
 			if (sscanf(optarg, "%63[^:]:%d", host, &port) == 2) {
+				if (port < 1 || port > 65535) {
+					fprintf(stderr, "uck_netd: invalid backend port\n");
+					return 1;
+				}
 				snprintf(backend_host, sizeof(backend_host),
 					 "%s", host);
 				backend_port = port;

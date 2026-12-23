@@ -353,11 +353,18 @@ static int uck_send_process(u32 dest_node, struct task_struct *task,
 		return -EACCES;
 	}
 
-	/* Send process state */
+	/* Send process state. payload_len is a wire u32 and the send
+	 * path takes an int: a state over INT_MAX would truncate. */
+	if (state_len > INT_MAX) {
+		pr_err("uck: migration state too large (%zu bytes)\n", state_len);
+		mutex_unlock(&dest->sock_lock);
+		return -EFBIG;
+	}
+
 	memset(&hdr, 0, sizeof(hdr));
 	hdr.type = UCK_MSG_PROC_STATE;
 	hdr.src_node = uck_state.local_node.node_id;
-	hdr.payload_len = state_len;
+	hdr.payload_len = (u32)state_len;
 	hdr.epoch = uck_state.cluster_epoch;
 
 	ret = uck_net_send_msg(dest->sock, &hdr, state_buf, state_len);

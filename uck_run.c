@@ -107,7 +107,7 @@ static int cmd_jobs(int fd)
 	printf("%-6s %-6s %-8s %-6s %s\n",
 	       "---", "----", "-----", "----", "-------");
 
-	for (i = 0; i < query.count; i++) {
+	for (i = 0; i < query.count && i < (int)(sizeof(query.jobs) / sizeof(query.jobs[0])); i++) {
 		struct uck_job_info *j = &query.jobs[i];
 		printf("%-6u %-6u %-8s %-6d %s\n",
 		       j->job_id, j->node_id,
@@ -185,10 +185,20 @@ int main(int argc, char *argv[])
 	while ((opt = getopt_long(argc, argv, "n:p:h", long_opts, NULL)) != -1) {
 		switch (opt) {
 		case 'n':
-			dest_node = atoi(optarg);
+			/* atoi() silently wraps negatives/overflow into
+			 * unsigned fields; parse and range-check. */
+			dest_node = (int)strtol(optarg, NULL, 10);
+			if (dest_node < 0) {
+				fprintf(stderr, "uck_run: invalid --node value\n");
+				return 1;
+			}
 			break;
 		case 'p':
-			parallel = atoi(optarg);
+			parallel = (int)strtol(optarg, NULL, 10);
+			if (parallel < 0) {
+				fprintf(stderr, "uck_run: invalid --parallel value\n");
+				return 1;
+			}
 			break;
 		case 'h':
 		default:
@@ -218,7 +228,7 @@ int main(int argc, char *argv[])
 		}
 		fd = open_uck();
 		if (fd < 0) return 1;
-		int ret = cmd_wait(fd, atoi(argv[optind + 1]));
+		int ret = cmd_wait(fd, (int)strtol(argv[optind + 1], NULL, 10));
 		close(fd);
 		return ret;
 	}

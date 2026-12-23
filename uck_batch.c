@@ -259,6 +259,16 @@ void uck_handle_batch_page_req(struct socket *client,
 		pgoff_t idx = req.offsets[i] >> PAGE_SHIFT;
 		bool downgrade = false;
 
+		/* Wire-supplied offsets must be page-aligned and inside
+		 * the region, exactly as in the single-page handlers:
+		 * otherwise the unmap below feeds an unchecked
+		 * mmap_pgoff + idx into a loff_t shift. */
+		if (req.offsets[i] >= region->info.size ||
+		    (req.offsets[i] & ~PAGE_MASK)) {
+			uck_sock_send(client, zero_page, PAGE_SIZE);
+			continue;
+		}
+
 		mutex_lock(&region->lock);
 		entry = uck_page_lookup(region, idx);
 		if (entry && entry->page) {
@@ -309,6 +319,10 @@ int uck_build_prefetch_list(struct uck_region *region, pgoff_t fault_index,
 	pgoff_t idx;
 	int nr_prefetch;
 
+	if (max_pages <= 0 || fault_index >=
+			    (region->info.size >> PAGE_SHIFT))
+		return 0;
+
 	max_index = region->info.size >> PAGE_SHIFT;
 	fault_entry = uck_page_lookup(region, fault_index);
 	fault_owner = (fault_entry && fault_entry->owner_node) ?
@@ -317,11 +331,14 @@ int uck_build_prefetch_list(struct uck_region *region, pgoff_t fault_index,
 	/* Always include the faulting page first */
 	out_indices[count++] = fault_index;
 
-	/* Per-region adaptive prefetch pattern detection */
-	if (fault_index == region->last_fault_index + 1 ||
-	    (fault_index > region->last_fault_index &&
+	/* Per-region adaptive prefetch pattern detection. Check the
+	 * PGOFF_MAX wrap bound before any addition on last_fault_index. */
+	if ((region->last_fault_index <= PGOFF_MAX - (UCK_BATCH_MAX_PAGES + 1) &&
+	     fault_index > region->last_fault_index &&
 	     fault_index <= region->last_fault_index + UCK_BATCH_MAX_PAGES + 1 &&
-	     uck_page_lookup(region, fault_index - 1) != NULL)) {
+	     uck_page_lookup(region, fault_index - 1) != NULL) ||
+	    (region->last_fault_index < PGOFF_MAX &&
+	     fault_index == region->last_fault_index + 1)) {
 		region->sequential_count++;
 		if (region->sequential_count > 4 &&
 		    region->prefetch_window < UCK_BATCH_MAX_PAGES) {

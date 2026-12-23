@@ -46,27 +46,45 @@ static struct uck_remote_node *uck_find_least_loaded(void)
 		 *   Task count:      10% weight
 		 * Lower score = better target */
 		{
-			int cpu_score = node->stats.load_avg;  /* 0-100 */
+			int cpu_score = 0;
 			int mem_score = 0;
 			int io_score = 0;
 			int task_score = 0;
 			int total;
+			u64 used_mem;
 
-			/* Memory pressure: ratio of used to total */
-			if (node->stats.total_mem > 0)
-				mem_score = (int)((node->stats.total_mem -
-						   node->stats.free_mem) * 100 /
+			/* load_avg is a wire-supplied u32 (fixed point);
+			 * clamp to 0-100 instead of letting a value over
+			 * INT_MAX cast negative and invert the score. */
+			cpu_score = node->stats.load_avg > 100 ?
+				    100 : (int)node->stats.load_avg;
+
+			/* Memory pressure: ratio of used to total. Clamp
+			 * free_mem first: a peer reporting free > total
+			 * would underflow the u64 subtraction. */
+			if (node->stats.total_mem > 0) {
+				used_mem = node->stats.total_mem -
+					   min(node->stats.free_mem,
+					       node->stats.total_mem);
+				mem_score = (int)(used_mem * 100 /
 						  node->stats.total_mem);
+				if (mem_score > 100)
+					mem_score = 100;
+			}
 
 			/* I/O wait percentage (if available in stats) */
 			io_score = 0;  /* Placeholder until stats extended */
 
-			/* Task density */
-			if (node->stats.nr_cpus > 0)
-				task_score = node->stats.nr_running * 100 /
-					     (node->stats.nr_cpus * 4);
-			if (task_score > 100)
-				task_score = 100;
+			/* Task density, in 64-bit: nr_running * 100 wraps
+			 * in 32 bits above ~43M tasks. */
+			if (node->stats.nr_cpus > 0) {
+				u64 denom = (u64)node->stats.nr_cpus * 4;
+
+				task_score = (int)((u64)node->stats.nr_running *
+						   100 / denom);
+				if (task_score > 100)
+					task_score = 100;
+			}
 
 			total = cpu_score * 40 / 100 +
 				mem_score * 30 / 100 +

@@ -50,8 +50,18 @@ static void uck_ratelimit_refill(struct uck_node_ratelimit *rl)
 
 	elapsed_ms = jiffies_to_msecs(now - rl->last_refill);
 	if (elapsed_ms > 0) {
-		unsigned long new_tokens = rl->refill_rate * elapsed_ms / 1000;
-		rl->tokens = min(rl->tokens + new_tokens, rl->max_tokens);
+		/* Saturate rather than compute refill_rate * elapsed_ms
+		 * directly: the product overflows unsigned long for a
+		 * huge module-param rate or a long idle/suspend gap,
+		 * under-filling the bucket. Only the headroom to
+		 * max_tokens matters. */
+		if (rl->tokens >= rl->max_tokens ||
+		    rl->refill_rate == 0 ||
+		    elapsed_ms > (rl->max_tokens - rl->tokens) * 1000 /
+				 rl->refill_rate)
+			rl->tokens = rl->max_tokens;
+		else
+			rl->tokens += rl->refill_rate * elapsed_ms / 1000;
 		rl->last_refill = now;
 	}
 }

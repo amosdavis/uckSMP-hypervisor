@@ -173,8 +173,14 @@ static u32 uck_hyper_pick_node(void)
 				continue;
 
 			score = 10000 + (int)cpus -
-				(int)((node->stats.load_avg * 500 +
-				       node->stats.nr_running * 200) / cpus);
+				(int)(((u64)node->stats.load_avg * 500 +
+				       (u64)node->stats.nr_running * 200) /
+				      cpus);
+			/* Clamp: peer-supplied u32 stats can make the
+			 * penalty exceed the base score, driving the
+			 * result negative and inverting the ranking. */
+			if (score < 0)
+				score = 0;
 
 			if (score > best_score) {
 				best_score = score;

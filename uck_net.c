@@ -467,6 +467,18 @@ static void uck_handle_page_request(struct socket *client,
 		return;
 	}
 
+	/* Wire-supplied offset must be page-aligned and inside the
+	 * region: an unchecked idx would create RB-tree entries for
+	 * pages outside the region (unbounded growth per request) and
+	 * feed the unmap below an overflowing loff_t. */
+	if (hdr->page_offset >= region->info.size ||
+	    (hdr->page_offset & ~PAGE_MASK)) {
+		resp.flags = 1;
+		resp.payload_len = 0;
+		uck_sock_send(client, &resp, sizeof(resp));
+		return;
+	}
+
 	mutex_lock(&region->lock);
 	entry = uck_page_lookup(region, idx);
 	if (entry && entry->page) {
@@ -529,6 +541,12 @@ static void uck_handle_invalidate(struct socket *client,
 	mutex_unlock(&uck_state.lock);
 
 	if (region) {
+		/* Same bounds check as the page-request handler: reject
+		 * out-of-region / unaligned offsets instead of allocating
+		 * an entry for them or unmapping a wrapped loff_t. */
+		if (hdr->page_offset >= region->info.size ||
+		    (hdr->page_offset & ~PAGE_MASK))
+			goto send_ack;
 		mutex_lock(&region->lock);
 		mapping = region->mapping;
 		mmap_pgoff = region->mmap_pgoff;
@@ -575,6 +593,7 @@ static void uck_handle_invalidate(struct socket *client,
 		}
 	}
 
+send_ack:
 	memset(&ack, 0, sizeof(ack));
 	ack.type = UCK_MSG_INVALIDATE_ACK;
 	ack.src_node = uck_state.local_node.node_id;
@@ -674,7 +693,11 @@ static int uck_handle_client(void *data)
 			uck_handle_node_leave(client, &hdr);
 			break;
 		case UCK_MSG_EPOCH_UPDATE:
-			if (hdr.epoch > uck_state.cluster_epoch) {
+			/* Accept only forward progress in serial-number
+			 * space (RFC 1982): a plain '>' comparison lets an
+			 * unauthenticated peer pin the epoch at UINT32_MAX,
+			 * after which no update can ever advance it. */
+			if ((int32_t)(hdr.epoch - uck_state.cluster_epoch) > 0) {
 				uck_state.cluster_epoch = hdr.epoch;
 				uck_audit_log("epoch",
 					      "updated epoch to %u from node %u",

@@ -90,6 +90,13 @@ struct uck_page_entry *uck_page_alloc_entry(struct uck_region *region,
 {
 	struct uck_page_entry *entry;
 
+	/* Defensive: an index at or beyond the region extent is never
+	 * a real page. Fault and prefetch paths are already bounded,
+	 * but the wire handlers must not be able to grow the tree with
+	 * arbitrary indices. */
+	if (index >= region->info.size >> PAGE_SHIFT)
+		return NULL;
+
 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
 	if (!entry)
 		return NULL;

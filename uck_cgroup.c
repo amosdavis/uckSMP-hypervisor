@@ -274,8 +274,11 @@ int uck_cgroup_update_local(void)
 		return -ENOSPC;
 	}
 
-	/* Enforce page limit */
-	if (!uck_memctl_can_alloc(mem_usage / PAGE_SIZE)) {
+	/* Enforce page limit. mem_usage / PAGE_SIZE is a u64 page
+	 * count; reject values that would truncate when narrowed
+	 * to the unsigned int parameter. */
+	if (mem_usage / PAGE_SIZE > UINT_MAX ||
+	    !uck_memctl_can_alloc((unsigned int)(mem_usage / PAGE_SIZE))) {
 		pr_warn("uck: memory limit reached\n");
 		return -ENOMEM;
 	}
@@ -317,7 +320,8 @@ void uck_handle_cgroup_stats(struct socket *client, struct uck_msg_hdr *hdr)
 static int uck_proc_cgroup_show(struct seq_file *m, void *v)
 {
 	u64 total_cpu = 0, total_mem = 0;
-	u32 total_tasks = 0;
+	u64 total_tasks = 0;  /* u64: summing peer-supplied u32 nr_tasks
+			       * values would wrap in 32 bits */
 	int i;
 
 	uck_cgroup_update_local();
@@ -355,7 +359,7 @@ static int uck_proc_cgroup_show(struct seq_file *m, void *v)
 	}
 
 	seq_printf(m, "--- TOTAL ---\n");
-	seq_printf(m, "%-6s %-8u %-16llu %-16llu\n",
+	seq_printf(m, "%-6s %-8llu %-16llu %-16llu\n",
 		   "all", total_tasks,
 		   total_cpu / 1000000ULL,
 		   total_mem / (1024 * 1024));
@@ -406,7 +410,10 @@ int uck_cgroup_init(void)
 				uck_cgroup_v2_available = false;
 			} else {
 				strcpy(uck_cgroup_dir, uck_cgroup_path);
-				if (uck_cgroup_dir[strlen(uck_cgroup_dir) - 1] != '/')
+				/* Empty module param: len - 1 would index
+				 * before the buffer. */
+				if (strlen(uck_cgroup_dir) > 0 &&
+				    uck_cgroup_dir[strlen(uck_cgroup_dir) - 1] != '/')
 					strcat(uck_cgroup_dir, "/");
 			}
 			path_put(&ctrl_path);

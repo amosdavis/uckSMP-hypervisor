@@ -24,7 +24,9 @@ struct uck_audit_entry {
 };
 
 static struct uck_audit_entry audit_ring[UCK_AUDIT_RING_SIZE];
-static atomic_t audit_ring_head = ATOMIC_INIT(0);
+/* unsigned_long: a signed atomic_t head wraps negative after 2^31 logs,
+ * and negative % UCK_AUDIT_RING_SIZE would index before the ring. */
+static atomic_long_t audit_ring_head = ATOMIC_LONG_INIT(0);
 static DEFINE_SPINLOCK(audit_lock);
 
 void uck_audit_log(const char *event, const char *fmt, ...)
@@ -34,7 +36,8 @@ void uck_audit_log(const char *event, const char *fmt, ...)
 	va_list args;
 	unsigned long flags;
 
-	idx = atomic_inc_return(&audit_ring_head) % UCK_AUDIT_RING_SIZE;
+	idx = (int)(atomic_long_inc_return(&audit_ring_head) &
+		    (UCK_AUDIT_RING_SIZE - 1));
 
 	spin_lock_irqsave(&audit_lock, flags);
 	entry = &audit_ring[idx];
@@ -66,7 +69,8 @@ static int uck_proc_audit_show(struct seq_file *m, void *v)
 	int i, head;
 	unsigned long flags;
 
-	head = atomic_read(&audit_ring_head);
+	head = (int)(atomic_long_read(&audit_ring_head) &
+		     (UCK_AUDIT_RING_SIZE - 1));
 
 	spin_lock_irqsave(&audit_lock, flags);
 	for (i = 0; i < UCK_AUDIT_RING_SIZE; i++) {

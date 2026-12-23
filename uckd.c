@@ -41,6 +41,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <signal.h>
+#include <stdint.h>
 
 #include "uck.h"
 
@@ -97,8 +98,12 @@ static int parse_remote(const char *s, struct uck_node_info *info)
 	int port;
 	if (sscanf(s, "%u:%63[^:]:%d", &info->node_id, ip_str, &port) != 3)
 		return -1;
+	/* No range check here truncated the __u16 port (e.g. -1
+	 * became 65535, 70000 became 4464). */
+	if (port < 1 || port > 65535)
+		return -1;
 	info->ip_addr = inet_addr(ip_str);
-	info->port = port;
+	info->port = (uint16_t)port;
 	info->flags = 0;
 	return 0;
 }
@@ -107,6 +112,8 @@ static char *trim(char *s)
 {
 	char *end;
 	while (*s && (*s == ' ' || *s == '\t')) s++;
+	if (*s == '\0')
+		return s;  /* empty: s + strlen(s) - 1 would point before s */
 	end = s + strlen(s) - 1;
 	while (end > s && (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r'))
 		*end-- = '\0';

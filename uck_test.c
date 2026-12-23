@@ -89,6 +89,8 @@ int main(int argc, char *argv[])
 		clock_gettime(CLOCK_MONOTONIC, &end);
 		double elapsed = (end.tv_sec - start.tv_sec) +
 				 (end.tv_nsec - start.tv_nsec) / 1e9;
+		if (elapsed <= 0.0)
+			elapsed = 1e-9;  /* avoid inf MB/s on a sub-tick loop */
 
 		printf("uck_test: wrote %zu MB in %.3f seconds (%.1f MB/s)\n",
 		       REGION_SIZE / (1024 * 1024), elapsed,
@@ -125,6 +127,8 @@ int main(int argc, char *argv[])
 		clock_gettime(CLOCK_MONOTONIC, &end);
 		double elapsed = (end.tv_sec - start.tv_sec) +
 				 (end.tv_nsec - start.tv_nsec) / 1e9;
+		if (elapsed <= 0.0)
+			elapsed = 1e-9;  /* avoid inf MB/s on a sub-tick loop */
 
 		printf("uck_test: read %zu MB in %.3f seconds (%.1f MB/s)\n",
 		       REGION_SIZE / (1024 * 1024), elapsed,
