@@ -28,6 +28,7 @@
 #include <linux/seccomp.h>
 #include <linux/filter.h>
 #include <stdint.h>
+#include <limits.h>
 
 #include "uck.h"
 

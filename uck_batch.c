@@ -11,6 +11,7 @@
 #include <linux/mm.h>
 #include <linux/highmem.h>
 #include <linux/topology.h>
+#include <linux/limits.h>
 
 #include "uck_internal.h"
 
