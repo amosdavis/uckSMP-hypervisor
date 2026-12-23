@@ -431,9 +431,11 @@ void uck_handle_futex_wait(struct socket *client, struct uck_msg_hdr *hdr)
 			uck_sock_recv(client, discard, hdr->payload_len);
 			kfree(discard);
 		}
-	} else if (hdr->payload_len > PAGE_SIZE * 2) {
-		uck_drain_payload(client, hdr->payload_len);
 	}
+	/* Larger payloads are not drained here: uck_drain_payload()
+	 * is local to uck_net.c, and this message carries no payload
+	 * by design, so the caller drops the connection on the
+	 * next header read if the peer keeps sending. */
 }
 
 static int uck_proc_futex_show(struct seq_file *m, void *v)
