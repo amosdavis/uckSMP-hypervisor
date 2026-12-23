@@ -44,11 +44,15 @@ bool uck_memctl_can_alloc(unsigned int nr_pages)
 		uck_state.max_pages_total = override_pages;
 		uck_state.max_pages = override_pages;
 	} else if (uck_state.max_pages_total == 0 || uck_applied_override != 0) {
-		/* Calculate based on system memory */
+		/* Calculate based on system memory. Clamp the
+		 * percentage first: a root-written value > 100 (or
+		 * huge) would overflow si.totalram * pct and
+		 * produce a garbage limit. */
 		struct sysinfo si;
+		unsigned long pct = min_t(unsigned long, uck_max_pages_pct, 100);
+
 		si_meminfo(&si);
-		uck_state.max_pages_total =
-			si.totalram * uck_max_pages_pct / 100;
+		uck_state.max_pages_total = si.totalram * pct / 100;
 		uck_state.max_pages = uck_state.max_pages_total;
 	}
 	uck_applied_override = override_pages;

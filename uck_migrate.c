@@ -268,9 +268,13 @@ void uck_handle_proc_state(struct socket *client, struct uck_msg_hdr *hdr)
 						       "(%d), dropping page\n",
 						       inc->pages_capacity);
 						/* Drain this page's payload so the
-						 * message stream stays framed */
+						 * message stream stays framed.
+						 * Do NOT count the dropped page:
+						 * nr_pages must stay <=
+						 * pages_capacity, or
+						 * uck_write_state_file() would
+						 * read pages[] out of bounds. */
 						uck_sock_recv(client, discard, PAGE_SIZE);
-						inc->nr_pages++;
 						continue;
 					}
 					new_cap = inc->pages_capacity * 2;

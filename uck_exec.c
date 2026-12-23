@@ -429,6 +429,13 @@ int uck_submit_remote_exec(struct uck_remote_exec_req *req)
 	}
 
 	job_id = uck_state.next_job_id++;
+	if (job_id == 0)
+		job_id = uck_state.next_job_id++;  /* skip 0, reserved as "none" */
+	if (job_id == 0) {  /* wrapped all the way around: refuse rather
+			     * than reuse a still-PENDING job_id */
+		mutex_unlock(&uck_state.jobs_lock);
+		return -EAGAIN;
+	}
 	memset(&uck_state.jobs[slot], 0, sizeof(uck_state.jobs[slot]));
 	uck_state.jobs[slot].job_id = job_id;
 	uck_state.jobs[slot].state = UCK_JOB_PENDING;

@@ -14,6 +14,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <sys/ioctl.h>
 
 #include "uck.h"
@@ -77,10 +78,13 @@ static int cmd_migrate(int argc, char *argv[])
 		return 1;
 	}
 
-	req.pid = atoi(argv[2]);
-	req.dest_node = atoi(argv[3]);
+	req.pid = (uint32_t)strtol(argv[2], NULL, 10);
+	req.dest_node = (uint32_t)strtol(argv[3], NULL, 10);
 
-	if (req.pid == 0 || req.dest_node == 0) {
+	/* strtol() keeps negatives distinct; a negative value cast to
+	 * __u32 would wrap to a huge pid/node. */
+	if (req.pid == 0 || req.dest_node == 0 ||
+	    strtol(argv[2], NULL, 10) < 0 || strtol(argv[3], NULL, 10) < 0) {
 		fprintf(stderr, "Invalid PID or node ID\n");
 		return 1;
 	}
@@ -113,7 +117,11 @@ static int cmd_drain(int argc, char *argv[])
 	}
 
 	memset(&info, 0, sizeof(info));
-	info.node_id = (unsigned)atoi(argv[2]);
+	info.node_id = (uint32_t)strtol(argv[2], NULL, 10);
+	if (strtol(argv[2], NULL, 10) < 0) {
+		fprintf(stderr, "Invalid node ID\n");
+		return 1;
+	}
 
 	fd = open_uck();
 	if (fd < 0)

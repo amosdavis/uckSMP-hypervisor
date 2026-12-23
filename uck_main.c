@@ -782,6 +782,11 @@ static long uck_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		struct uck_region_info rinfo;
 		if (copy_from_user(&rinfo, (void __user *)arg, sizeof(rinfo)))
 			return -EFAULT;
+		/* Same size validation as CREATE_REGION: a zero or
+		 * unaligned size desynchronises the fault path from
+		 * the page-index bounds used elsewhere. */
+		if (rinfo.size == 0 || (rinfo.size & ~PAGE_MASK))
+			return -EINVAL;
 		mutex_lock(&uck_state.lock);
 		ret = uck_join_region(&rinfo);
 		mutex_unlock(&uck_state.lock);

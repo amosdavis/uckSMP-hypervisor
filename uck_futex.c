@@ -124,11 +124,11 @@ static int uck_futex_wake_local(u64 region_id, u64 offset, u32 nr_wake)
 	spin_lock_irqsave(&uck_futex_lock, flags);
 	hash_for_each_possible(uck_futex_table, w, node, key) {
 		if (w->region_id == region_id && w->offset == offset) {
+			if (woken >= nr_wake)
+				break;
 			w->woken = true;
 			wake_up_process(w->task);
 			woken++;
-			if (woken >= nr_wake)
-				break;
 		}
 	}
 	spin_unlock_irqrestore(&uck_futex_lock, flags);
@@ -420,14 +420,22 @@ void uck_handle_futex_wake(struct socket *client, struct uck_msg_hdr *hdr)
  */
 void uck_handle_futex_wait(struct socket *client, struct uck_msg_hdr *hdr)
 {
-	/* Informational only; discard payload if any */
-	if (hdr->payload_len > 0) {
+	/* Informational only; discard payload if any. This message
+	 * carries no payload by design, and payload_len is a raw
+	 * wire u32: bound it before it reaches kmalloc() and the
+	 * int-length recv, or >INT_MAX truncates to a negative
+	 * length. */
+	if (hdr->payload_len > 0 && hdr->payload_len <= PAGE_SIZE * 2) {
 		void *discard = kmalloc(hdr->payload_len, GFP_KERNEL);
 		if (discard) {
 			uck_sock_recv(client, discard, hdr->payload_len);
 			kfree(discard);
 		}
 	}
+	/* Larger payloads are not drained here: uck_drain_payload()
+	 * is local to uck_net.c, and this message carries no payload
+	 * by design, so the caller drops the connection on the
+	 * next header read if the peer keeps sending. */
 }
 
 static int uck_proc_futex_show(struct seq_file *m, void *v)

@@ -289,20 +289,27 @@ void uck_get_cluster_info(struct uck_cluster_info *info)
 
 	memset(info, 0, sizeof(*info));
 	info->num_nodes = 1; /* count self */
-	info->total_cpus = uck_state.local_stats.nr_cpus;
 	info->total_mem = uck_state.local_stats.total_mem;
 	info->total_free_mem = uck_state.local_stats.free_mem;
-	info->total_running = uck_state.local_stats.nr_running;
+	/* Accumulate in u64 and clamp on output: peer-supplied
+	 * nr_cpus/nr_running are u32 and the sums can wrap. */
+	{
+		u64 total_cpus = uck_state.local_stats.nr_cpus;
+		u64 total_running = uck_state.local_stats.nr_running;
 
-	for (i = 0; i < uck_state.num_nodes; i++) {
-		struct uck_remote_node *node = &uck_state.nodes[i];
-		if (!node->alive)
-			continue;
-		info->num_nodes++;
-		info->total_cpus += node->stats.nr_cpus;
-		info->total_mem += node->stats.total_mem;
-		info->total_free_mem += node->stats.free_mem;
-		info->total_running += node->stats.nr_running;
+		for (i = 0; i < uck_state.num_nodes; i++) {
+			struct uck_remote_node *node = &uck_state.nodes[i];
+			if (!node->alive)
+				continue;
+			info->num_nodes++;
+			total_cpus += node->stats.nr_cpus;
+			info->total_mem += node->stats.total_mem;
+			info->total_free_mem += node->stats.free_mem;
+			total_running += node->stats.nr_running;
+		}
+		info->total_cpus = total_cpus > UINT_MAX ? UINT_MAX : (u32)total_cpus;
+		info->total_running = total_running > UINT_MAX ? UINT_MAX :
+				       (u32)total_running;
 	}
 }
 

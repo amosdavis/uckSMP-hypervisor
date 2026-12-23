@@ -27,6 +27,8 @@
 #include <sys/syscall.h>
 #include <linux/seccomp.h>
 #include <linux/filter.h>
+#include <stdint.h>
+#include <limits.h>
 
 #include "uck.h"
 
@@ -189,6 +191,7 @@ int main(int argc, char *argv[])
 	struct uck_vma_desc *vmas = NULL;
 	struct uck_fd_desc *fds = NULL;
 	struct uck_thread_state *threads = NULL;
+	size_t vma_size = 0, fd_size = 0, tsize = 0;
 	int nr_pages = 0;
 
 	if (argc >= 3 && strcmp(argv[1], "--test-seccomp") == 0)
@@ -219,9 +222,19 @@ int main(int argc, char *argv[])
 		(unsigned long long)state_hdr.nr_vmas,
 		state_hdr.nr_fds, state_hdr.nr_threads);
 
-	/* Read VMA descriptors */
+	/* Read VMA descriptors. nr_vmas is a peer-controlled __u64:
+	 * check the multiply before it wraps size_t, and bound the
+	 * later iteration by the count actually read, not by a
+	 * truncated (int) cast. */
 	if (state_hdr.nr_vmas > 0) {
-		size_t vma_size = state_hdr.nr_vmas * sizeof(struct uck_vma_desc);
+		if (state_hdr.nr_vmas >
+		    SIZE_MAX / sizeof(struct uck_vma_desc)) {
+			fprintf(stderr, "uck_restore: nr_vmas too large\n");
+			close(fd);
+			return 1;
+		}
+		vma_size = (size_t)state_hdr.nr_vmas *
+			   sizeof(struct uck_vma_desc);
 		vmas = malloc(vma_size);
 		if (!vmas || read_exact(fd, vmas, vma_size) < 0) {
 			fprintf(stderr, "uck_restore: short read on VMAs\n");
@@ -233,7 +246,14 @@ int main(int argc, char *argv[])
 
 	/* Read FD descriptors */
 	if (state_hdr.nr_fds > 0) {
-		size_t fd_size = state_hdr.nr_fds * sizeof(struct uck_fd_desc);
+		if (state_hdr.nr_fds >
+		    SIZE_MAX / sizeof(struct uck_fd_desc)) {
+			fprintf(stderr, "uck_restore: nr_fds too large\n");
+			free(vmas);
+			close(fd);
+			return 1;
+		}
+		fd_size = (size_t)state_hdr.nr_fds * sizeof(struct uck_fd_desc);
 		fds = malloc(fd_size);
 		if (!fds || read_exact(fd, fds, fd_size) < 0) {
 			fprintf(stderr, "uck_restore: short read on FDs\n");
@@ -246,8 +266,16 @@ int main(int argc, char *argv[])
 
 	/* Read per-thread register descriptors */
 	if (state_hdr.nr_threads > 0) {
-		size_t tsize = state_hdr.nr_threads *
-			       sizeof(struct uck_thread_state);
+		if (state_hdr.nr_threads >
+		    SIZE_MAX / sizeof(struct uck_thread_state)) {
+			fprintf(stderr, "uck_restore: nr_threads too large\n");
+			free(fds);
+			free(vmas);
+			close(fd);
+			return 1;
+		}
+		tsize = (size_t)state_hdr.nr_threads *
+			sizeof(struct uck_thread_state);
 		threads = malloc(tsize);
 		if (!threads || read_exact(fd, threads, tsize) < 0) {
 			fprintf(stderr, "uck_restore: short read on threads\n");
@@ -292,14 +320,18 @@ int main(int argc, char *argv[])
 		return 0;
 	}
 
-	/* Restore VMAs */
-	for (i = 0; i < (int)state_hdr.nr_vmas; i++) {
+	/* Restore VMAs. Iterate only over VMAs actually read: the
+	 * header count is __u64 and an (int) cast would wrap. */
+	for (i = 0; (size_t)i < vma_size / sizeof(*vmas); i++) {
 		struct uck_vma_desc *v = &vmas[i];
 		int prot = 0;
-		size_t len = v->end - v->start;
+		size_t len;
 
-		if (len == 0 || v->start >= 0x7ffffffffffff000ULL)
+		/* end < start wraps size_t; mmap would reject it, but
+		 * reject it explicitly rather than relying on that. */
+		if (v->end <= v->start || v->start >= 0x7ffffffffffff000ULL)
 			continue;
+		len = (size_t)(v->end - v->start);
 
 		if (v->flags & 0x1) prot |= PROT_READ;  /* VM_READ */
 		if (v->flags & 0x2) prot |= PROT_WRITE; /* VM_WRITE */
@@ -314,9 +346,11 @@ int main(int argc, char *argv[])
 #ifdef MAP_FIXED_NOREPLACE
 			int ffd = open(v->path, O_RDONLY);
 			if (ffd >= 0) {
-				mmap((void *)v->start, len, prot,
-				     MAP_PRIVATE | MAP_FIXED_NOREPLACE,
-				     ffd, (off_t)(v->pgoff * 4096ULL));
+				/* pgoff * 4096 must fit a signed off_t. */
+				if (v->pgoff <= (uint64_t)INT64_MAX / 4096ULL)
+					mmap((void *)v->start, len, prot,
+					     MAP_PRIVATE | MAP_FIXED_NOREPLACE,
+					     ffd, (off_t)(v->pgoff * 4096ULL));
 				close(ffd);
 			}
 #endif
@@ -337,14 +371,40 @@ int main(int argc, char *argv[])
 		}
 	}
 
-	/* Read and place pages */
+	/* Read and place pages. Each address comes from the
+	 * (peer-controlled) state file, so it must be page-aligned,
+	 * non-wrapping, and contained in a VMA restored above --
+	 * otherwise this is an arbitrary 4 KiB write into the
+	 * restore process. */
 	for (i = 0; i < nr_pages; i++) {
 		unsigned long addr;
 		char page_data[4096];
+		size_t j;
+		int in_vma = 0;
 
 		if (read_exact(fd, &addr, sizeof(addr)) < 0 ||
 		    read_exact(fd, page_data, sizeof(page_data)) < 0)
 			break;
+
+		if ((addr & 4095UL) == 0 &&
+		    addr <= ULONG_MAX - 4096UL) {
+			for (j = 0; j < vma_size / sizeof(*vmas); j++) {
+				struct uck_vma_desc *v = &vmas[j];
+
+				if (v->flags & 0x2 && /* VM_WRITE */
+				    addr >= v->start &&
+				    addr + 4096UL <= v->end) {
+					in_vma = 1;
+					break;
+				}
+			}
+		}
+		if (!in_vma) {
+			fprintf(stderr,
+				"uck_restore: skipping page at %lx: not in a writable restored VMA\n",
+				addr);
+			continue;
+		}
 
 		/* Copy page data to the mapped address */
 		memcpy((void *)addr, page_data, 4096);
@@ -353,7 +413,7 @@ int main(int argc, char *argv[])
 	close(fd);
 
 	/* Restore file descriptors */
-	for (i = 0; i < (int)state_hdr.nr_fds; i++) {
+	for (i = 0; (size_t)i < fd_size / sizeof(*fds); i++) {
 		struct uck_fd_desc *f = &fds[i];
 		int newfd;
 
